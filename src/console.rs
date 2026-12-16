@@ -119,16 +119,25 @@ impl Error {
     fn response(&self) -> Response {
         use Error::*;
         let (status, message) = match self {
-            Bad => ("400 Bad Request", "リクエストの形式が正しくありません。"),
-            Unauthorized => ("401 Unauthorized", "認証情報が必要です。"),
-            Forbidden => ("403 Forbidden", "この操作は許可されていません。"),
-            Unknown => ("404 Not Found", "指定されたページはありません。"),
-            Method => ("405 Method Not Allowed", "この操作には対応していません。"),
-            Large => ("413 Content Too Large", "入力が上限を超えています。"),
-            Type => ("415 Unsupported Media Type", "JSON形式の入力が必要です。"),
-            Stale => ("409 Conflict", "署名済み設定または確認済みの草案が変わりました。再読み込みして差分を確認してください。"),
-            Invalid => ("422 Unprocessable Content", "規則の形式、グループ、重複、または差分の上限を確認してください。"),
-            Unavailable => ("503 Service Unavailable", "設定を検証できません。署名、期限、世代、端末登録を確認してください。"),
+            Bad => ("400 Bad Request", "Invalid request format."),
+            Unauthorized => ("401 Unauthorized", "Authentication required."),
+            Forbidden => ("403 Forbidden", "This action is not allowed."),
+            Unknown => ("404 Not Found", "Page not found."),
+            Method => ("405 Method Not Allowed", "Unsupported request method."),
+            Large => ("413 Content Too Large", "The request exceeds the size limit."),
+            Type => ("415 Unsupported Media Type", "Expected a JSON request."),
+            Stale => (
+                "409 Conflict",
+                "The signed configuration or reviewed draft has changed. Reload and review the changes again.",
+            ),
+            Invalid => (
+                "422 Unprocessable Content",
+                "Check the rule format, group names, duplicate IDs and the number of access changes.",
+            ),
+            Unavailable => (
+                "503 Service Unavailable",
+                "Cannot verify the configuration. Check the signatures, expiration time, generation and device registration.",
+            ),
         };
         Response {
             status,

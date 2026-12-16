@@ -1,12 +1,14 @@
-# リリースの作成と検証
+# Create and verify a release
 
-[CI and release](https://github.com/penguin425/nagiori/actions/workflows/ci.yml) は、`Cargo.toml` の `[package].version` に `v` を付けたタグを新しく push すると、テストとビルドを実行し、成功後に [GitHub Releases](https://github.com/penguin425/nagiori/releases) へ配布物と変更履歴を公開する。個人用トークンの登録は不要。
+**English** · [日本語](release.ja.md)
 
-## 公開する
+The [CI and release workflow](https://github.com/penguin425/nagiori/actions/workflows/ci.yml) tests and builds nagiori when you push a new tag matching the version in the root `Cargo.toml` prefixed with `v`. After all checks pass, it publishes the archives, checksums and generated release notes to [GitHub Releases](https://github.com/penguin425/nagiori/releases). The workflow uses GitHub's built-in token. You do not need to configure a personal access token.
 
-1. バージョンを変更する場合は、ルートの `Cargo.toml` を更新し、`cargo check` で `Cargo.lock` に反映する。両方を同じ PR に含める。
-2. PR の検査と4種類のビルドが通ったら、変更を `main` にマージする。
-3. 公開するコミットを確認し、タグを1つだけ push する。次の例はバージョンが `0.4.0` で、`v0.4.0` が未使用の場合に限る。
+## Publish a release
+
+1. If the version is changing, update `version` in the `[package]` section of the root `Cargo.toml`. Run `cargo check` to update `Cargo.lock` and include both files in the same pull request.
+2. Wait for the pull request checks and all four platform builds to pass, then merge into `main`.
+3. Verify the commit you want to release and push a single tag. The example below assumes the package version is `0.4.0` and the tag `v0.4.0` is still available.
 
 ```sh
 git switch main
@@ -16,45 +18,54 @@ git tag -a v0.4.0 -m "nagiori 0.4.0"
 git push origin refs/tags/v0.4.0
 ```
 
-- `v0.4.0` は通常のリリース、`v0.5.0-rc.1` はプレリリースになる。プレリリースは Latest に指定しない。ビルドメタデータ（`+build` など）は扱わない。
-- ローカルでのタグ作成、通常のブランチへの push、PR、手動実行、定期実行では公開しない。公開前に試すには Actions で **CI and release → Run workflow** を選ぶ。配布物は各実行の Artifacts から7日間取得できる。
-- タグとバージョンの不一致、検査の失敗、配布物の不足、ビルド中のタグの移動・削除を検出した場合は公開しない。タグの付け替えで既存リリースを更新する処理はない。一時的な失敗は Actions から再実行し、公開途中の下書きが残っていれば先に内容を確認する。公開済みの修正には新しいバージョンを使う。
-- 公開ジョブだけがリポジトリへの書き込み権限を持つ。`main` の保護とタグの保護は別設定なので、リリース権限を限定したい場合は GitHub の Rulesets で `v*` タグの作成・変更・削除を制限する。
+A tag such as `v0.4.0` creates a regular release. A tag such as `v0.5.0-rc.1` creates a prerelease that GitHub will exclude from **Latest**. The workflow does not support build metadata such as `+build`.
 
-## ダウンロードしたファイルを確認する
+To test the release process without publishing, open **Actions → CI and release → Run workflow**. Build artifacts remain available in the run's **Artifacts** section for seven days. Creating a tag locally, pushing a branch, opening a pull request, or running the workflow manually or on a schedule never publishes a release.
 
-同じリリースから対象のアーカイブと `nagiori-<バージョン>-SHA256SUMS.txt` を取得する。下の例では `0.4.0` を使う。
+Publication stops if the tag and version disagree, a check fails, an archive is missing, or the tag moves or disappears during the build. Moving a tag cannot update an existing release. For a temporary failure, inspect any draft left by the interrupted run before retrying in Actions. Use a new version to correct a published release.
 
-| 環境 | アーカイブ |
+Only the publish job has write access to the repository. The rules protecting `main` do not cover tags. To restrict who can release, use GitHub rulesets to limit creation, updates and deletion of `v*` tags.
+
+## Verify a download
+
+Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release. The examples use version `0.4.0`.
+
+| Platform | Archive |
 |---|---|
-| Linux x86-64（Ubuntu 24.04 でビルド） | `nagiori-0.4.0-linux-x86_64.tar.gz` |
+| Linux x86-64, built on Ubuntu 24.04 | `nagiori-0.4.0-linux-x86_64.tar.gz` |
 | Windows x64 | `nagiori-0.4.0-windows-x86_64.zip` |
-| macOS 13以降・Apple Silicon | `nagiori-0.4.0-macos-arm64.tar.gz` |
-| macOS 13以降・Intel | `nagiori-0.4.0-macos-x86_64.tar.gz` |
+| macOS 13 or later on Apple Silicon | `nagiori-0.4.0-macos-arm64.tar.gz` |
+| macOS 13 or later on Intel | `nagiori-0.4.0-macos-x86_64.tar.gz` |
 
-Linux ではダウンロードしたアーカイブだけを検証できる。
+On Linux, run the following command in your download directory. It checks the archives present there and skips files for other platforms. Confirm that the output lists your archive as `OK`.
 
 ```sh
 sha256sum --check --ignore-missing nagiori-0.4.0-SHA256SUMS.txt
 ```
 
-macOS では `shasum -a 256 nagiori-0.4.0-macos-arm64.tar.gz`、Windows の PowerShell では `Get-FileHash .\nagiori-0.4.0-windows-x86_64.zip -Algorithm SHA256` の値を一覧の該当行と照合する。違っていた場合は実行しない。
+On macOS, use `shasum -a 256 nagiori-0.4.0-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.0-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.** SHA-256 checks file integrity. The release includes no publisher signature.
 
-アーカイブには `nagiori/bin/` 以下の実行ファイルと第三者ライセンス一覧、ソース、設計書、利用手順が入る。OpenSSL は各バイナリに組み込む。Windows の Wintun DLL は別途必要。[デスクトップ版の注意点](desktop.md)も確認する。SHA-256 はファイルの整合性を調べるもので、配布元の署名は付かない。
+### Archive contents
 
-## CI で確認する範囲
+Each platform archive contains the executable and third-party license notices under `nagiori/bin/`, along with the Rust source, tests, [design document](nagiori-design.md) and operating guides. Each release binary includes OpenSSL. Windows also requires a separately obtained Wintun DLL. See the [desktop guide](desktop.md) before use.
 
-[ワークフロー](https://github.com/penguin425/nagiori/blob/main/.github/workflows/ci.yml) は Rust stable を使い、Linux で書式、Clippy、ワークスペースのテスト、ループバック通信、端末承認、管理画面、梱包処理を確認する。各 OS の配布ビルドでは `nagiori --version` を検査する。TUN を使う実通信の検証範囲は[検証記録](verification.md)を参照。
+For the Cloudflare Worker, download the **Source code** archive from the same release tag or check out that tag in the repository. The `control/` directory is omitted from the platform archives. See [configuration sync](sync.md) for setup and local tests.
 
-パケット処理のテストでは、合成した TCP・UDP の入力と破損した入力を使う。通常は各256ケース、毎週月曜日と手動実行時は実行 ID をシードに各10,000ケースを追加する。失敗時はログに出るシードと件数を使って再現できる。
+## What CI checks
+
+The [workflow](https://github.com/penguin425/nagiori/blob/main/.github/workflows/ci.yml) uses stable Rust. On Linux it checks formatting, runs Clippy and the workspace tests, and exercises loopback networking, local approval, the management console and packaging. Each platform build checks the output of `nagiori --version`. See the [verification record](verification.md) for tests involving live traffic through TUN interfaces.
+
+Packet tests generate synthetic TCP and UDP traffic and malformed inputs. Each property normally runs 256 cases. Every Monday and on manual runs, CI adds 10,000 cases per property using the workflow run ID as the random seed. To reproduce a failure, substitute the seed and case count from the log in the first command below. The second command runs the Python packaging tests.
 
 ```sh
 NAGIORI_PACKET_SEED=12345 NAGIORI_PACKET_CASES=10000 cargo test --locked -p nagiori-packet tests::properties
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-### 依存関係の監査
+### Dependency audit
 
-`cargo audit` は PR、`main` への push、タグ、手動実行、毎週の定期実行で `Cargo.lock` を検査する。新しい脆弱性の検出や監査自体の失敗は公開を止める。
+`cargo audit` checks `Cargo.lock` on pull requests, pushes to `main`, release tags, manual runs and the weekly schedule. A new vulnerability finding or a failed audit blocks publication.
 
-現行の `curve25519-dalek 4.1.3` については [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) が報告されている。この版で該当の AVX-512 実装が有効になるのは nightly ビルドに限られる。公式の回避策に従い、CI と配布ビルドには stable を使う。ロックファイル中の同ライブラリが 4.1.3 のみで、コンパイラが安定版のときだけ、この1件を CI に警告として表示して監査の失敗条件から外す。ローカルの `cargo audit` では引き続き検出される。修正版（5.1.0以降）への移行時にはこの例外を削除する。
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) covers `curve25519-dalek 4.1.3`. In that version, only nightly builds enable the affected AVX-512 implementation. CI and release builds follow the advisory's workaround by using stable Rust.
+
+CI reports this specific advisory as a warning and excludes it from the failure criteria only when the compiler is stable and `4.1.3` is the sole version of `curve25519-dalek` in the lockfile. A local `cargo audit` still reports the advisory. Remove the exception when upgrading to a fixed version, `5.1.0` or later.

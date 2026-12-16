@@ -1,14 +1,16 @@
-# v3 自動鍵交換モードの運用手順
+# Automatic key exchange with v3
 
-検証版 v0.4.0 の `--pq auto` は、参加端末同士でWireGuard用の事前共有鍵（PSK）を作り、ペアごとに定期更新する。端末の登録、初回配布と期限証明の更新は管理者が行う。初回受理後は[署名済み構成の自動取得と接続要求の通知](sync.md)を利用できる。権限を広げる変更には、影響を受ける端末での承認も必要になる。
+**English** · [日本語](auto.ja.md)
 
-**機密データを扱わない隔離環境で試す。** 鍵交換とWireGuardを結び付ける手順は実験的な実装で、外部監査を受けていない。試験の実施結果と制約は[検証記録](verification.md)を参照する。
+In the v0.4.0 experimental release, `--pq auto` lets each pair of nodes derive and periodically rotate a WireGuard preshared key (PSK). Administrators enroll the nodes, distribute the initial configuration and renew leases. After initial acceptance, you can [fetch signed configurations automatically and receive connection requests](sync.md). Each affected node must also approve changes that expand its access.
 
-以下の例はLinuxの固定接続を扱う。中継構成とNAT越えは[中継サーバーの手順](relay.md)、ローカルのルール編集は[管理画面](console.md)、WindowsとmacOSの設定は[デスクトップ接続](desktop.md)を参照する。
+**Test in an isolated environment without sensitive data.** The procedure that binds the key exchange to WireGuard is experimental and has had no external audit. See the [verification record](verification.md) for test results and limitations.
 
-## 1　まず1台で構成を確認する
+The examples use Linux nodes with fixed endpoints. See [relay setup](relay.md) for relaying and NAT traversal, the [management console](console.md) for editing rules locally, and [desktop connections](desktop.md) for Windows and macOS.
 
-配布物の `nagiori` ディレクトリで、一般ユーザーとして実行する。システムのOpenSSL 3.5以降（`libssl.so.3`、`libcrypto.so.3`）と、JSONを読むために以下の例では `jq` を使う。ソースからビルドする場合は [README](../README.md) を参照し、`bin/nagiori` を `target/release/nagiori` に読み替える。
+## 1. Check the configuration on one machine
+
+Run these commands as an unprivileged user from the `nagiori` directory in the release archive. The examples use `jq` to read JSON. GitHub release binaries include OpenSSL. If you build from source, follow the [README](../README.md) and substitute `target/release/nagiori` for `bin/nagiori`. The default Linux source build uses the system's OpenSSL 3.5 or later (`libssl.so.3` and `libcrypto.so.3`).
 
 ```bash
 umask 077
@@ -21,72 +23,72 @@ bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 4
 bin/nagiori eval --config "$lab/network.json" --from laptop --to server --protocol udp --port 5300
 ```
 
-各端末が第1世代を受理し、adminの `pq` が `auto`、`rekey_seconds` が120、`local_policy_accepted` が `true` であることを確認する。上の3件は許可される。次の操作は拒否され、終了コード1を返す。
+Check that each node has accepted generation 1. For `admin`, expect `pq` to be `auto`, `rekey_seconds` to be `120` and `local_policy_accepted` to be `true`. The policy allows all three flows above. The next command checks a denied flow and returns exit code 1.
 
 ```bash
 bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 22
 ```
 
-`demo` は使い捨ての鍵と署名文書を作成して各端末の初回登録まで行う。`eval` は草案に対する新規通信の判定で、どちらもVPN通信を始めない。所有者・更新者・全端末の秘密鍵が同じディレクトリに残るため、デモ環境を配布しない。
+`demo` creates disposable keys and signed documents and completes the initial enrollment of all three nodes. `eval` checks how the draft policy would handle a new flow. Neither command starts the VPN. Keep the demo directory private because it contains the private keys for the owner, the renewal authority (`renew` role) and every node.
 
-## 2　隔離した3端末で自動更新を試す
+## 2. Test automatic rotation with three isolated nodes
 
-実通信試験にはPython 3.12以降、iproute2、util-linux、`/dev/net/tun`、非特権ユーザー名前空間とネットワーク名前空間が必要。前項のデモとは独立した一時環境を作る。通常ユーザーで実行する。
+The traffic tests require Python 3.12 or later, iproute2, util-linux, `/dev/net/tun`, and support for unprivileged user and network namespaces. Run the tests as a regular user. They create their own temporary environment independently of the demo.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py --auto bin/nagiori
 ```
 
-この試験の更新間隔は5秒。全3ペアの両端で鍵が切り替わり、確立済みのTCP通信が続くかを調べる。次に署名済みの新世代でTCP 22の許可を取り消し、既存接続と新規接続の両方を確認する。UDPの戻り通信、期限切れ、TUN撤去と経路復元も検査する。ポート22・443には試験用のTCPリスナーを使う。
+The test sets a five-second rekey interval. It checks that keys rotate at both ends of all three pairs while an established TCP connection stays open. It then revokes access to TCP port 22 in a new signed generation and tests both existing and new connections. It also checks UDP replies, lease expiry, TUN removal and restoration of the routing table. Test TCP listeners run on ports 22 and 443.
 
-次の例ではadminとserver間の鍵交換用TCPだけを一時的に遮断する。影響を受けるペアの停止、他ペアでの通信継続、遮断解除後の復旧を確認する。
+The next test temporarily blocks only the TCP key exchange between `admin` and `server`. It checks that the affected pair stops forwarding, the `laptop`–`server` pair stays connected and the affected pair recovers when the block is lifted.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py --auto --outage bin/nagiori
 ```
 
-権限の追加を試すには次のコマンドを使う。署名済みの新しい許可を受け取った2台のエンジンが停止し、両端の承認と再起動でTCP 22番が通ることを試験する。デモ用の一時環境では端末ごとの承認操作を自動で模擬する。
+Run the following test to grant additional access. The two affected engines should stop when they receive the new signed grant. After both nodes approve the change and restart, the test checks connectivity to TCP port 22. The script simulates local approval on each node in the disposable environment.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py --guard bin/nagiori
 ```
 
-試験スクリプトのv3選択は `--auto`。スクリプトの `--pq` は[v2の手動方式](post-quantum.md)を選ぶ。ソース一式がある場合は、TUNなしでも `cargo test --locked --test auto_cli` で個別登録、署名検証、世代と権限の扱いを検査できる。
+In `tests/netns.py`, `--auto` selects v3 and `--pq` selects the [manual v2 procedure](post-quantum.md). With the full source tree, you can also run `cargo test --locked --test auto_cli` without a TUN device to check individual enrollment, signature verification, generation handling and access approvals.
 
-## 3　端末ごとに登録する
+## 3. Enroll each node separately
 
-以下はデモと独立したネットワーク `office` の例。v1・v2の状態を自動変換する機能はない。全役割を新規登録し、移行中に併用する場合はネットワークID、状態ディレクトリ、仮想IP範囲を分ける。初期化時の `--pq auto` を省略するとv1になる。
+This example creates a network called `office` independently of the demo. There is no automatic migration of v1 or v2 state. Enroll all roles from scratch. If you run both networks during migration, give them distinct network IDs, state directories and virtual IP ranges. Omitting `--pq auto` during initialization selects v1.
 
-各役割の作業場所を分離して `umask 077` を設定し、`--state` にはまだ存在しないパスを指定する。公開情報や署名文書の受け渡しには認証と暗号化がある経路を使用する。状態ディレクトリは端末外へ送らない。
+Use a separate workspace for each role, set `umask 077` and give `--state` a path that does not yet exist. Transfer public information and signed documents over an authenticated, encrypted channel. Keep each state directory on the machine that created it.
 
-### 所有者と更新者の公開鍵を固定する
+### Pin the public keys of the owner and renewal authority
 
-オフラインの所有者端末で実行する。
+Run this command on the owner's offline machine.
 
 ```bash
 bin/nagiori init --role owner --state owner --network office --pq auto > owner-public.json
 ```
 
-更新者と各参加端末に `owner-public.json` を届ける。両公開鍵が所有者の画面に表示したものと一致することを別経路で照合してから、各端末で以下の変数を設定する。
+Send `owner-public.json` to the renewal authority and each participating node. Use a separate channel to verify that both public keys match the values on the owner's screen. Then set these variables on each recipient machine.
 
 ```bash
 owner_ed="$(jq -er .public_key owner-public.json)"
 owner_pq="$(jq -er .pq_public_key owner-public.json)"
 ```
 
-更新者は配布サーバーから隔離した環境で実行し、出力した公開情報を所有者へ返す。
+Initialize the renewal authority in an environment isolated from the distribution server. Send the public information it generates back to the owner.
 
 ```bash
 bin/nagiori init --role renew --state renew --network office --pq auto \
   --owner-key "$owner_ed" --owner-pq-key "$owner_pq" > renew-public.json
 ```
 
-### 参加端末の公開鍵を照合する
+### Verify the node public keys
 
-各端末で `id` をそれぞれ `admin`、`laptop`、`server` として実行する。端末ごとにローカルの状態ディレクトリ名は `node` とする。出力した公開情報だけを所有者へ返す。
+Run the following commands on each node, setting `id` to `admin`, `laptop` or `server` as appropriate. Each machine uses `node` as its local state directory. Return only the public information to the owner.
 
 ```bash
 id=admin
@@ -94,16 +96,16 @@ bin/nagiori init --role node --state node --node "$id" --network office --pq aut
   --owner-key "$owner_ed" --owner-pq-key "$owner_pq" > "$id-public.json"
 ```
 
-所有者は更新者と各端末のID・公開鍵を別経路で照合する。フィールド名は同じでも役割によって内容が異なる。すべて小文字の16進表記で、下の長さは16進表記に変換する前のバイト数を示す。
+The owner should use a separate channel to verify the identity and public keys of the renewal authority and each node. The same field names hold different keys depending on the role. All keys use lowercase hexadecimal. The lengths below are in bytes before hex encoding.
 
-| 役割 | `public_key` | `pq_public_key` |
+| Role | `public_key` | `pq_public_key` |
 |---|---|---|
-| 所有者・更新者 | Ed25519、32バイト | ML-DSA-87、2,592バイト |
-| 参加端末 | WireGuard、32バイト | 本人確認用のEd25519とML-DSA-87、合計2,624バイト。全体をそのまま `auth_key` に設定 |
+| Owner or renewal authority | Ed25519, 32 bytes | ML-DSA-87, 2,592 bytes |
+| Participating node | WireGuard, 32 bytes | Ed25519 and ML-DSA-87 authentication keys, 2,624 bytes in total. Copy the entire value into `auth_key`. |
 
-### 接続先と通信規則を決める
+### Configure endpoints and access rules
 
-所有者が[設定例](../crates/policy/examples/network.json)に公開鍵を入れる。次の例では、隔離された外側ネットワークに `192.0.2.2`、`192.0.2.3`、`192.0.2.5` が割り当て済みとする。別の検証環境では実際の固定IPv4アドレスに合わせる。
+The owner adds the verified public keys to the [sample configuration](../crates/policy/examples/network.json). This example assumes that `192.0.2.2`, `192.0.2.3` and `192.0.2.5` are already assigned on an isolated network. Substitute the fixed IPv4 addresses used in your lab.
 
 ```bash
 jq --slurpfile a admin-public.json --slurpfile l laptop-public.json \
@@ -117,13 +119,13 @@ jq --slurpfile a admin-public.json --slurpfile l laptop-public.json \
 bin/nagiori review --state owner --config network.json
 ```
 
-- 各端末の `endpoint` に同じ番号のTCPとUDPを用意する。TCPは鍵交換、UDPはWireGuardの通信に使う。各ペアでASCII順の端末IDが先の側からTCP接続する。たとえばadminはlaptopとserverへ、laptopはserverへ接続する。アプリのACLで全拒否していても鍵交換は発生する。
-- 上記の設定例はTCP 22と443を対象とする。v3デモではさらに `group:users` から `group:servers` へのUDP 5300が初回から許可される。手動構成で同じ試験が必要なら、署名前にその許可規則を追加する。
-- v3の端末数は2〜64台。文書ごとの上限は1 MiB。すべての端末が固定の接続先と `auth_key` を持つ。v2の `kem_key`、`offer`、`pin-offer` は使用しない。
+- Each node's `endpoint` must accept TCP and UDP on the same port number. TCP carries the key exchange and UDP carries WireGuard traffic. The node whose ID comes first in ASCII order initiates the TCP connection. Here, `admin` connects to `laptop` and `server`, and `laptop` connects to `server`. Key exchanges still take place when the application ACL denies all traffic.
+- The sample configuration covers TCP ports 22 and 443. The v3 demo also allows UDP port 5300 from `group:users` to `group:servers` at enrollment. To run the same UDP test with a manual configuration, add that rule before signing.
+- A v3 network supports 2 to 64 nodes. Each document is limited to 1 MiB. Every node needs a fixed endpoint and an `auth_key`. Omit the v2 `kem_key` field and skip the `offer` and `pin-offer` commands.
 
-### 署名、期限証明、初回受理
+### Sign the configuration, issue a lease and accept the first snapshot
 
-所有者は `review` の `identities` でID・仮想IP・接続先・鍵の指紋を確認する。`changes` は前回署名した構成との実効権限の差分。初回は全拒否を基準に表示する。内容を確認してから署名し、更新者へ `manifest.json` を渡す。
+As the owner, check each node's ID, virtual IP, endpoint and key fingerprint under `identities` in the `review` output. `changes` shows differences in effective access since the last configuration you signed. The initial review uses a deny-all baseline. Once the details are correct, sign the configuration and send `manifest.json` to the renewal authority.
 
 ```bash
 renew_ed="$(jq -er .public_key renew-public.json)"
@@ -133,13 +135,13 @@ bin/nagiori sign --state owner --config network.json --generation 1 \
   --rekey-seconds 120 --out manifest.json
 ```
 
-更新者は所有者の署名を検証し、期限証明付きの `snapshot.json` を各端末へ配布する。設定と期限証明の両方でEd25519とML-DSA-87の署名がすべて必要になる。
+The renewal authority verifies the owner's signatures and issues a lease. Distribute the resulting `snapshot.json` to each node. The snapshot contains the manifest and the lease, each signed with both Ed25519 and ML-DSA-87.
 
 ```bash
 bin/nagiori renew --state renew --manifest manifest.json --out snapshot.json
 ```
 
-各端末で初回の許可範囲を確認する。`initial: true` のときは追加承認を求められない。**最初に受理する内容が、その端末の権限上限になる。** 次の確認と受理を分け、意図しない通信が許可されていれば所有者に設定の修正を依頼する。
+Review the initial permissions on each node. When `initial` is `true`, no separate approval is required. **The first snapshot a node accepts sets its local access limit.** Review the snapshot before accepting it. If it allows unintended traffic, ask the owner to correct the configuration.
 
 ```bash
 bin/nagiori review --state node --snapshot snapshot.json
@@ -150,24 +152,24 @@ bin/nagiori accept --state node --snapshot snapshot.json
 bin/nagiori up --dry-run --state node --snapshot snapshot.json
 ```
 
-`accept` は設定を保存し、`up --dry-run` はLinuxでの変更計画を表示する。実際に起動するには[隔離環境用TUNランチャー](../crates/net/README.md)で、状態パスを上記の `node` に、待受ポートを自端末の `endpoint` に合わせる。エンジンは標準入出力に非永続TUNを受け継いで動作する。
+`accept` saves the configuration. `up --dry-run` displays the proposed Linux network changes. To start the VPN, use the [TUN launcher for isolated labs](../crates/net/README.md) with the path to the local `node` directory and the port from this node's `endpoint`. The engine inherits a nonpersistent TUN device on standard input and standard output.
 
-## 4　権限の追加を端末で承認する
+## 4. Approve additional access on the affected nodes
 
-例として、laptopからserverへのTCP 22を新しく許可するとする。所有者は全員のTCP 22を拒否する規則より前に許可規則を入れ、`bin/nagiori review --state owner --config network.json` を再実行する。次の差分が意図した変更と合うかを確認する。
+Suppose `laptop` needs access to TCP port 22 on `server`. The owner adds an allow rule before the rule that denies everyone access to TCP port 22, then reruns `bin/nagiori review --state owner --config network.json`. Check that the output matches the intended change.
 
 ```json
 {"src":"laptop","dst":"server","protocol":"tcp","port_start":22,"port_end":22,"granted":true}
 ```
 
-問題がなければ前項の署名手順で `--generation 2` を指定し、更新者が新しい期限証明を発行する。各端末では受け取った新しいファイルを `next.json` として別に保管する。端末での確認と承認はエンジンの停止中に行う。
+If the change is correct, repeat the signing procedure with `--generation 2` and have the renewal authority issue a new lease. On each node, save the new snapshot separately as `next.json`. Stop the engine before reviewing and approving the change locally.
 
 ```bash
 bin/nagiori review --state node --snapshot next.json > review.json
 jq '{node, generation, rekey_seconds, identities, changes, approval_required, digest}' review.json
 ```
 
-`changes` はその端末が送受信に関わる差分を示す。ポートの両端は範囲に含む。`granted: true` は新しい許可、`false` は取り消し。この例ではlaptopとserverでそれぞれ `approval_required: true` になる。**その端末で内容を確認し、許可する場合だけ**次を実行する。
+`changes` lists changes to incoming and outgoing permissions for this node. Port ranges include both endpoints. A `granted` value of `true` indicates a new permission and `false` indicates a revocation. In this example, both `laptop` and `server` report `approval_required` as `true`. **Run the next commands only after reviewing the change on that node and deciding to allow it.**
 
 ```bash
 digest="$(jq -er .digest review.json)"
@@ -175,21 +177,21 @@ bin/nagiori approve --state node --snapshot next.json --digest "$digest"
 bin/nagiori status --state node | jq '{generation, local_policy_accepted}'
 ```
 
-承認対象は実効的な通信許可の拡大。外側の接続先や鍵更新間隔だけを変更しても追加承認を求めないため、これらの値も別途確認する。ダイジェストは当該端末の基準、変更後の構成と署名対象に結び付いている。所有者の出力や他端末の値、ファイル全体のSHA-256は代用できない。内容が変わった場合は再確認する。確認を省いて自動承認する処理は組まない。
+Approval applies to increases in effective access. Review endpoints and rekey intervals separately because changes to those values alone do not trigger approval. The digest binds the node's local baseline, the proposed configuration and the signed manifest. The owner's output, another node's digest and the SHA-256 of the entire file cannot substitute for it. Repeat the review if the contents change. Never automate approval in a way that skips review.
 
-- **影響がない端末、権限の縮小だけの場合**　`approval_required: false` なら `bin/nagiori accept --state node --snapshot next.json` で受理する。受理した制限を後から緩める操作には再び承認が必要になる。
-- **承認前に受理を試した場合**　新しい許可があれば、有効な署名があっても `accept` は失敗し、稼働中のエンジンが読み込んだ場合は転送を停止する。最高世代は更新され、元の世代へは戻せない。承認済みの上限は変わらない。同じ構成を確認して承認するか、所有者に権限を絞った新しい世代を依頼する。`review` と `up --dry-run` は受理状態を変更しない。
-- **再開**　承認または受理したファイルを起動時の `--snapshot` に指定する。更新は同じファイルシステムで原子的に行う。`status` の世代や承認済み表示だけでは疎通を確認できない。両端で許可されているサービスを使って確認する。
+- **Unaffected nodes and reductions in access.** If `approval_required` is `false`, run `bin/nagiori accept --state node --snapshot next.json`. Restoring a permission after accepting its revocation requires fresh approval.
+- **Attempting acceptance before approval.** A new grant causes `accept` to fail even when the signatures are valid. A running engine stops forwarding if it loads that generation. The node records the highest verified generation, preventing a return to earlier generations. Its approved access limit stays unchanged. Review and approve that same configuration or ask the owner for a newer generation with narrower permissions. Neither `review` nor `up --dry-run` changes the acceptance state.
+- **Restarting.** Pass the approved or accepted file to `--snapshot` at startup. Replace it atomically on the same filesystem for subsequent updates. Use a service allowed at both ends to test connectivity. The generation and approval fields in `status` alone cannot confirm that traffic is flowing.
 
-## 5　更新の見方と制約
+## 5. Understand key rotation and its limits
 
-| 事象 | 確認すること |
+| Event | What to check |
 |---|---|
-| 通信鍵の自動更新 | `--rekey-seconds` は署名する値で、5〜3,600秒、既定120秒。正常に更新できれば既存フローを維持する。初回の鍵交換が終わるまで該当するペアの通信はできない |
-| 鍵交換が続けて失敗 | 最後に成功した交換の開始時点から更新間隔の3倍、既定360秒で該当ピアを停止する。固定TCP宛先と署名済み世代の一致を確認する。再試行で鍵を確立できれば再び通信できる |
-| 設定世代が変わった | すべてのピア鍵とフローを再設定する。既存TCPは再接続が必要。アドレスや経路も変わる場合はTUNを作り直す |
-| 期限証明が切れた | 全体が停止する。更新者は期限前に同じ構成で `renew` を再実行し、新しい証明を配布する。証明の有効期間は最長24時間、設定本体は最長30日。通信鍵の自動更新では延長されない |
+| Automatic key rotation | The signed `--rekey-seconds` setting ranges from 5 to 3,600 seconds and defaults to 120. Timely rotation preserves existing flows. Each pair can exchange traffic only after completing its first key exchange. |
+| Repeated key exchange failures | The node stops forwarding to the affected peer three rekey intervals after the start of the last successful exchange. The default deadline is 360 seconds. Verify the fixed TCP endpoint and check that both ends use the same signed generation. Traffic can resume after a successful retry. |
+| New configuration generation | The engine resets all peer keys and flows. Reconnect existing TCP sessions. Recreate the TUN device if addresses or routes also change. |
+| Expired lease | All forwarding stops. Before expiry, the renewal authority should run `renew` again on the same configuration and distribute the new lease. A lease lasts up to 24 hours and the configuration itself lasts up to 30 days. Automatic key rotation extends neither lifetime. |
 
-鍵交換はTLS 1.3の `SecP384r1MLKEM1024` に限定する。登録済みのEd25519公開鍵による相互認証に加え、双方が接続ごとにML-DSA-87で設定ハッシュと端末ペア、方向に結び付けた証明を検証する。認証とPSKには別々のTLSエクスポーター出力を使う。セッション再開は使わず、ペアごとのPSKはメモリだけに保持する。更新時はWireGuardのセッションを作り直すため、切替中のパケットが失われることがある。UDPの再送はアプリ側の責任となる。
+Key exchange uses TLS 1.3 with `SecP384r1MLKEM1024` exclusively. The peers authenticate each other with their enrolled Ed25519 keys. On every connection, each peer also verifies an ML-DSA-87 proof bound to the configuration hash, the node pair and the direction. Authentication and PSK derivation use separate TLS exporter outputs. Session resumption is disabled. Each pair's PSK stays in memory only. Rotation rebuilds the WireGuard session, so some packets may be lost during the switch. Applications must handle UDP retransmission.
 
-この仕組みは将来の長期鍵漏えいが過去の通信に与える影響を抑えることを目指す。量子攻撃に対する前方秘匿性は保証しない。長期秘密鍵と承認履歴はローカルに保存される。初回の過大な許可、端末の管理者権限の侵害、状態の削除や巻き戻しは端末の承認機構では防げない。運用上の制約は[失効と障害対応](operations.md)も参照する。
+The goal is to reduce the impact of a future long-term key leak on past traffic. Forward secrecy against quantum attacks is not guaranteed. Each node stores its long-term private keys and most recently approved access policy locally. Local approval cannot prevent overly broad initial grants, compromise of an administrator account, deletion of local state or rollback of that state. See [revocation and incident response](operations.md) for further operational limits.

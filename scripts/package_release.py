@@ -23,8 +23,10 @@ TARGETS = {
 BORINGTUN = "scripts/licenses/boringtun-0.7.1.txt"
 REQUIRED = {
     "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "SECURITY.md",
+    "README.ja.md", "SECURITY.ja.md", "CONTRIBUTING.md",
     "src/main.rs", "ui/app.js", "ui/index.html", "ui/style.css",
     "docs/nagiori-design.md", "docs/nagiori-design.pdf", "docs/console.png",
+    "docs/nagiori-design.ja.md", "docs/nagiori-design.ja.pdf", "docs/console.ja.png",
     "crates/policy/examples/network.json", "scripts/package_release.py", BORINGTUN,
 }
 SOURCE_TYPES = {

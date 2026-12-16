@@ -1,14 +1,16 @@
-# Linuxの変更計画と検証用TUN
+# Linux network planning and TUN setup for testing
 
-`nagiori-net` はLinuxの `iproute2` を絶対パスから読み取り専用で呼び出す。標準のIPv4ルール3本以外のポリシールーティング、VRF、仮想IPに重なる既存経路・アドレス、TUNを通る外側の経路を検出した場合は処理を止める。`Plan::inspect` が提案する経路はピアごとの /32 に限定する。外側IPv4のMTUはインターフェースと既知の経路情報から上限を確認する。実際のパス全体の到達性は別途試験が必要。
+**English** · [日本語](README.ja.md)
 
-`verify_active` は標準入力と標準出力の両方に渡されたTUNを `/proc/self/fdinfo` で照合する。さらに非永続、ヘッダーなし、単一キュー、MTU、自端末の /32、各ピア宛の経路と送信元アドレスを検証する。起動後に他プロセスが変更した経路を監視する機能はない。
+`nagiori-net` runs read-only `iproute2` commands using an absolute path on Linux. It stops if it finds IPv4 policy routing rules beyond the three standard rules, a VRF, an existing route or address that conflicts with a virtual IP, or an outer route through the tunnel. `Plan::inspect` proposes only a `/32` route for each peer. It checks the maximum outer IPv4 packet size against the interface MTU and known route information. Test end-to-end reachability separately.
 
-## 既に隔離した検証環境での例
+`verify_active` checks `/proc/self/fdinfo` to confirm that standard input and standard output both refer to the expected TUN device. It checks that the device is nonpersistent, uses one queue and omits the packet information header. It also verifies the MTU, the local `/32` address, and the route and source address for each peer. It does not monitor routing changes made by other processes after startup.
 
-通常はリポジトリ直下の `tests/netns.py` で試験する。個別の端末を手動で動かす場合は、以下のランチャーも利用できる。対象は Linux x86-64 / AArch64、`/dev/net/tun`、`/usr/sbin/ip`、Python 3.10以降。事前に専用の使い捨てネットワーク名前空間、外側IPv4の疎通、専用の一般ユーザーと署名済みの設定を準備する。
+## Run a node in an isolated lab
 
-この例では名前空間を `lab-admin`、専用ユーザーを `nagiorilab` とする。スクリプトと実行ファイルは管理者が内容を確認し、一般ユーザーから改変できない絶対パスに配置する。まず専用ユーザーとして同じ名前空間で計画を確認する。
+For routine testing, use `tests/netns.py` from the repository root. To run an individual node manually, use the [lab launcher](scripts/run-lab.py). It requires Linux on x86-64 or AArch64, `/dev/net/tun`, `/usr/sbin/ip` and Python 3.10 or later. First set up a disposable network namespace with working IPv4 connectivity outside the tunnel, a dedicated unprivileged account and a signed configuration.
+
+This example uses the namespace `lab-admin` and the dedicated account `nagiorilab`. An administrator should review the script and executable and install them at absolute paths that unprivileged users cannot modify. Preview the plan in the same namespace under the dedicated account.
 
 ```sh
 sudo ip netns exec lab-admin runuser -u nagiorilab -- \
@@ -17,7 +19,7 @@ sudo ip netns exec lab-admin runuser -u nagiorilab -- \
   --listen 0.0.0.0:51101 --dry-run
 ```
 
-署名済みの構成と計画を照合し、自分の仮想IP、全ピアの仮想IP、接続先の外側IP、MTUを手動で指定する。例のアドレスは文書用で、外部ホストには接続しない。
+Compare the plan with the signed configuration. Supply the local virtual IP, every peer's virtual IP, the outer IP addresses of the remote endpoints and the MTU manually. The example uses outer IP addresses reserved for documentation. Keep the test within the isolated lab.
 
 ```sh
 sudo ip netns exec lab-admin /usr/bin/python3 -I /opt/nagiori/run-lab.py \
@@ -29,13 +31,13 @@ sudo ip netns exec lab-admin /usr/bin/python3 -I /opt/nagiori/run-lab.py \
   --listen 0.0.0.0:51101
 ```
 
-ランチャーはPID 1と同じネットワーク名前空間を拒否する。ただし名前空間の隔離や安全性を保証する検査ではない。ローカルで指定した値と既存経路を確認してから、TUNを排他作成し、当該リンクだけにアドレスとピア経路を追加する。補助グループと管理権限を捨て、追加の権限取得を禁止してからエンジンに処理を渡す。標準入出力はTUN専用で、診断は標準エラー出力に表示される。最後のFDが閉じるとTUNとリンクに結び付いた経路が消える。
+The launcher refuses to run in the network namespace used by PID 1. This check alone cannot guarantee isolation or safety. After checking the local arguments and existing routes, it creates a TUN device with exclusive access and adds the address and peer routes only to that interface. It drops supplementary groups and administrative privileges and prevents further privilege gains before starting the engine. Standard input and output carry only TUN packets. Diagnostics go to standard error. Closing the last file descriptor removes the TUN device and the routes tied to it.
 
-この検証用ランチャーには署名の独立検証と常駐監視を実装していない。署名は権限を落としたエンジンが検証する。ランチャーを常設の特権サービスやsudoの権限委譲に使用しない。VPN停止後に別の経路が選択される場合がある。
+The lab launcher performs no independent signature verification or continuous monitoring. The unprivileged engine verifies signatures. Do not use the launcher as a permanent privileged service or delegate access to it through `sudo`. The OS may select another route when the VPN stops.
 
-### v3で中継を使うとき
+### Use a relay with v3
 
-[中継の導入手順](../../docs/relay.md)で署名済みの中継先を確認する。上の事前確認の `nagiori up` にも `--ticket /var/lib/nagiorilab/admin.ticket` を加える。ランチャーの `--relay` は外側のMTU検査用で、中継のIPだけを `--endpoint` に渡す。中継を使用するかどうかはエンジンが署名済み設定に従って判断する。
+Check the signed relay endpoint using the [relay setup guide](../../docs/relay.md). Add `--ticket /var/lib/nagiorilab/admin.ticket` to the `nagiori up` dry run above. The launcher's `--relay` flag adjusts the outer MTU check. Pass only the relay's IP address to `--endpoint`. The engine decides whether to use the relay based on the signed manifest.
 
 ```sh
 sudo ip netns exec lab-admin /usr/bin/python3 -I /opt/nagiori/run-lab.py \

@@ -1,17 +1,19 @@
-# セキュリティ上の問題を報告する
+# Reporting a security issue
 
-脆弱性の疑いがある場合は、[GitHub の非公開報告フォーム](https://github.com/penguin425/nagiori/security/advisories/new)からお知らせください。修正前の問題の詳細や再現手順を公開 Issue や Pull Request に投稿するのは避けてください。
+**English** · [日本語](SECURITY.ja.md)
 
-## 報告に含めてほしい情報
+Use [GitHub's private vulnerability reporting form](https://github.com/penguin425/nagiori/security/advisories/new) to report a suspected vulnerability. Keep details and reproduction steps out of public issues and pull requests until a fix is available.
 
-- `nagiori --version` の出力またはコミット ID、OS、登録時の `--pq` の指定（省略した場合はその旨）
-- 影響を受ける機能、発生条件、必要な権限、直結・中継のどちらで発生したか
-- 期待した動作、実際の動作、影響範囲。再現できる場合は、隔離環境での最小限の手順
+## What to include
 
-**非公開の報告にも秘密情報を含めないでください。** 状態ディレクトリ、秘密鍵、中継チケット、`relay.json`、認証情報を含む管理画面の URL は添付しないでください。ログは必要な箇所だけを抜粋し、実際の端末名や IP アドレスは仮の値に置き換えてください。
+- The output of `nagiori --version` or the commit ID, your operating system, and the `--pq` option used at enrollment. Mention if you omitted it.
+- The affected feature, conditions, required privileges, and whether the connection was direct or relayed.
+- The expected behavior, actual behavior, and impact. If you can reproduce the issue safely, include the smallest set of steps that demonstrates it in an isolated lab.
 
-## 現在の保護範囲
+**Keep secrets out of private reports too.** Never attach state directories, private keys, relay tickets, `relay.json`, or console URLs containing credentials. Share only relevant log excerpts. Replace real node names and IP addresses with placeholders.
 
-nagiori は隔離環境向けの検証版です。v3 の自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。業務ネットワークや機密データには使用しないでください。
+## Security boundaries
 
-v3 の端末承認は初回に受け入れた設定を基準にします。初回の過大な許可や、端末の管理者によるローカル状態の改変は防げません。ACL が制御するのは VPN を通る通信です。VPN 停止後の通常経路への切り替えを防ぐキルスイッチはありません。詳しくは[署名、失効、障害時の動作](docs/operations.md)をご覧ください。
+nagiori is an experimental VPN for isolated testing. The combination of automatic key exchange and additional authentication in v3 has not been independently audited. Keep production networks and sensitive data out of the test environment.
+
+Each v3 node uses the first accepted configuration as its approval baseline. Local approval cannot undo overly broad initial grants or prevent local administrators from tampering with state. ACLs apply only to traffic crossing the VPN. There is no kill switch to block traffic that takes a normal route after the VPN stops. See [trust, revocation, and failure handling](docs/operations.md).

@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,42 +16,66 @@ def browser_check(url, original, screenshot):
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"))
-        page = browser.new_page(viewport={"width": 1392, "height": 954}, locale="ja-JP")
+        page = browser.new_page(viewport={"width": 1392, "height": 954}, locale="en-US")
         page.set_default_timeout(6000)
         errors = []
         page.on("pageerror", lambda error: errors.append(error))
         page.goto(url)
         page.wait_for_selector("#overview")
-        assert page.inner_text(".brand").strip() == "nagiori" and "nagiori" in page.title()
+        assert page.inner_text(".brand").strip() == "nagiori" and page.title() == "Overview | nagiori"
+        assert page.get_attribute("html", "lang") == "en"
+        assert page.inner_text("#overview h1") == "Network overview"
+        assert page.inner_text("#map-count") == "3 devices · 3 groups"
+        assert re.search(r"[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}", page.inner_text("#facts"))
         assert "#" not in page.url and page.inner_text("#local-name") == "admin"
         if screenshot:
             page.screenshot(path=screenshot, full_page=True)
         page.reload()
-        page.click('[data-page="devices"]')
-        page.fill("#filter", "laptop")
-        page.click('[data-page="access"]')
-        page.click("#add-rule")
+        page.wait_for_selector("#overview")
+        nav = page.get_by_role("navigation", name="Main navigation")
+        nav.get_by_role("button", name="Devices").click()
+        page.get_by_role("searchbox", name="Search by name, IP or group").fill("laptop")
+        assert page.inner_text("#filtered-count") == "1"
+        page.get_by_role("button", name="laptop", exact=True).click()
+        assert "Key fingerprint" in page.inner_text("#identity")
+        page.get_by_role("button", name="Close").click()
+        nav.get_by_role("button", name="Signatures").click()
+        assert "Approved" in page.inner_text("#signature")
+        nav.get_by_role("button", name="Access control").click()
+        # Follow the SSH example in the console guide, then discard the draft.
+        page.get_by_role("button", name="Edit ssh-admin").click()
+        page.get_by_role("combobox", name="Source").select_option(label="All devices")
+        page.get_by_role("button", name="Save to draft").click()
+        page.get_by_role("button", name="Review changes").click()
+        page.wait_for_selector("#preview")
+        assert page.locator("#effects tbody tr").count() == 1
+        assert page.locator("#effects tbody td").all_inner_texts() == ["Granted", "laptop", "server", "TCP 22"]
+        page.get_by_role("button", name="Discard draft").click()
+        page.get_by_role("button", name="Discard", exact=True).click()
+        assert page.is_hidden("#preview") and page.inner_text("#draft-state") == "Signed"
+        page.get_by_role("button", name="Add rule").click()
         page.fill("#rule-id", "web-review")
         page.select_option("#rule-src", "group:users")
         page.select_option("#rule-dst", "group:servers")
         page.select_option("#rule-protocol", "tcp")
         page.fill("#rule-port", "8443")
         page.check('input[value="allow"]')
-        page.click("#editor [type=submit]")
-        page.click("#review")
+        page.get_by_role("button", name="Save to draft").click()
+        page.get_by_role("button", name="Review changes").click()
         page.wait_for_selector("#preview")
         impact = page.inner_text("#effects")
-        assert all(word in impact for word in ("8443", "laptop", "server")), impact
+        assert all(word in impact for word in ("Granted", "8443", "laptop", "server")), impact
         with page.expect_download() as info:
-            page.click("#export")
+            page.get_by_role("button", name="Download JSON").click()
         draft = json.loads(info.value.path().read_bytes())
         assert draft["nodes"] == original["nodes"]
         assert draft["policy"]["rules"][-1]["id"] == "web-review"
-        page.set_viewport_size({"width": 360, "height": 800})
-        page.wait_for_function("document.documentElement.scrollWidth <= window.innerWidth")
+        for width in (360, 448):
+            page.set_viewport_size({"width": width, "height": 800})
+            page.wait_for_function("document.documentElement.scrollWidth <= window.innerWidth")
         assert not errors, errors
         browser.close()
-        print("PASS   Chromium overview, mobile width, permission diff, exported public keys")
+        print("PASS   English console, device details, mobile width, access changes, exported public keys")
 
 
 def check(url, lab, args):
@@ -70,7 +95,8 @@ def check(url, lab, args):
             return json.loads(response.read())
 
     original = json.loads((lab / "network.json").read_bytes())
-    api(401, headers={})
+    unauthorized = api(401, headers={})
+    assert unauthorized["error"] == "Authentication required."
     api(403, headers={**auth, "Origin": "https://example.invalid"})
     api(403, headers={**auth, "Host": "example.invalid"})
     base = api(200)
@@ -91,7 +117,8 @@ def check(url, lab, args):
     if args.browser:
         browser_check(url, original, args.screenshot)
     (lab / "snapshot.json").write_bytes(b"{}")
-    api(503)
+    unavailable = api(503)
+    assert "Cannot verify the configuration" in unavailable["error"]
     print("PASS   loopback auth, reviewed download, stale draft and invalid signed state rejected")
 
 

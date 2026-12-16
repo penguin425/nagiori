@@ -8,17 +8,17 @@ The [CI and release workflow](https://github.com/penguin425/nagiori/actions/work
 
 1. If the version is changing, update `version` in the `[package]` section of the root `Cargo.toml`. Run `cargo check` to update `Cargo.lock` and include both files in the same pull request.
 2. Wait for the pull request checks and all four platform builds to pass, then merge into `main`.
-3. Verify the commit you want to release and push a single tag. The example below assumes the package version is `0.4.0` and the tag `v0.4.0` is still available.
+3. Verify the commit you want to release and push a single tag. The example below assumes the package version is `0.4.1` and the tag `v0.4.1` is still available.
 
 ```sh
 git switch main
 git pull --ff-only origin main
 git log -1 --oneline
-git tag -a v0.4.0 -m "nagiori 0.4.0"
-git push origin refs/tags/v0.4.0
+git tag -a v0.4.1 -m "nagiori 0.4.1"
+git push origin refs/tags/v0.4.1
 ```
 
-A tag such as `v0.4.0` creates a regular release. A tag such as `v0.5.0-rc.1` creates a prerelease that GitHub will exclude from **Latest**. The workflow does not support build metadata such as `+build`.
+A tag such as `v0.4.1` creates a regular release. A tag such as `v0.5.0-rc.1` creates a prerelease that GitHub will exclude from **Latest**. The workflow does not support build metadata such as `+build`.
 
 To test the release process without publishing, open **Actions → CI and release → Run workflow**. Build artifacts remain available in the run's **Artifacts** section for seven days. Creating a tag locally, pushing a branch, opening a pull request, or running the workflow manually or on a schedule never publishes a release.
 
@@ -28,22 +28,22 @@ Only the publish job has write access to the repository. The rules protecting `m
 
 ## Verify a download
 
-Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release. The examples use version `0.4.0`.
+Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release. The examples use version `0.4.1`.
 
 | Platform | Archive |
 |---|---|
-| Linux x86-64, built on Ubuntu 24.04 | `nagiori-0.4.0-linux-x86_64.tar.gz` |
-| Windows x64 | `nagiori-0.4.0-windows-x86_64.zip` |
-| macOS 13 or later on Apple Silicon | `nagiori-0.4.0-macos-arm64.tar.gz` |
-| macOS 13 or later on Intel | `nagiori-0.4.0-macos-x86_64.tar.gz` |
+| Linux x86-64, built on Ubuntu 24.04 | `nagiori-0.4.1-linux-x86_64.tar.gz` |
+| Windows x64 | `nagiori-0.4.1-windows-x86_64.zip` |
+| macOS 13 or later on Apple Silicon | `nagiori-0.4.1-macos-arm64.tar.gz` |
+| macOS 13 or later on Intel | `nagiori-0.4.1-macos-x86_64.tar.gz` |
 
 On Linux, run the following command in your download directory. It checks the archives present there and skips files for other platforms. Confirm that the output lists your archive as `OK`.
 
 ```sh
-sha256sum --check --ignore-missing nagiori-0.4.0-SHA256SUMS.txt
+sha256sum --check --ignore-missing nagiori-0.4.1-SHA256SUMS.txt
 ```
 
-On macOS, use `shasum -a 256 nagiori-0.4.0-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.0-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.** SHA-256 checks file integrity. The release includes no publisher signature.
+On macOS, use `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.** SHA-256 checks file integrity. The release includes no publisher signature.
 
 ### Archive contents
 

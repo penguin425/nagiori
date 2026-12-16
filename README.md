@@ -12,7 +12,7 @@ nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes
 
 In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.
 
-| Feature | [nagiori 0.4.0 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| Feature | [nagiori 0.4.1 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
 | Configuration | Manual enrollment, then [signed sync](docs/sync.md) or file delivery | Managed coordination service | Hosted or self-hosted management server |
 | Access control | First matching allow or deny rule. Nodes approve new access locally | [Grants and ACLs](https://tailscale.com/docs/features/access-control/grants/grants-explained) combine matching permissions | Policies between groups |

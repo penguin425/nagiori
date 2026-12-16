@@ -7,6 +7,7 @@ mod pq;
 mod relay;
 mod review;
 mod runtime;
+mod sync;
 use pq::Mode;
 mod store;
 
@@ -115,6 +116,39 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Upload the current verified v3 lease from the renewal state over mTLS.
+    Publish {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Fetch signed v3 snapshots and print verified connection requests as JSON lines.
+    Sync {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        /// Output for the latest verified snapshot, including changes awaiting approval.
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// Fetch once and exit without opening a WebSocket.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Send a short-lived signed connection request. Does not grant access.
+    Request {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        peer: String,
+        #[arg(long, default_value="tcp", value_parser=["tcp","udp"])]
+        protocol: String,
+        #[arg(long, value_parser=clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// Verify and durably accept a signed snapshot without connecting.
     Accept {
         #[arg(long)]
@@ -190,6 +224,7 @@ enum Command {
     Up {
         #[arg(long)]
         state: PathBuf,
+        /// Input for local mode or dry-run. Replaced by verified output with --sync-config.
         #[arg(long)]
         snapshot: PathBuf,
         #[arg(long, default_value = "mesh0")]
@@ -198,6 +233,9 @@ enum Command {
         listen: Option<SocketAddrV4>,
         #[arg(long)]
         dry_run: bool,
+        /// Fetch and watch signed v3 updates while running. Dry-run makes no requests.
+        #[arg(long)]
+        sync_config: Option<PathBuf>,
         /// Private file for this node only. Required when the manifest has a relay.
         #[arg(long)]
         ticket: Option<PathBuf>,
@@ -357,6 +395,20 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     match command {
+        Command::Publish { state, config } => sync::publish(&state, &config)?,
+        Command::Sync {
+            state,
+            config,
+            snapshot,
+            once,
+        } => sync::watch(&state, &config, &snapshot, once)?,
+        Command::Request {
+            state,
+            config,
+            peer,
+            protocol,
+            port,
+        } => sync::send(&state, &config, &peer, &protocol, port)?,
         Command::Init {
             state,
             role,
@@ -531,6 +583,7 @@ fn main() -> Result<()> {
             interface,
             listen,
             dry_run,
+            sync_config,
             ticket,
             relay_only,
         } => runtime::up(
@@ -541,6 +594,7 @@ fn main() -> Result<()> {
             dry_run,
             ticket.as_deref(),
             relay_only,
+            sync_config.as_deref(),
         )?,
     }
     Ok(())

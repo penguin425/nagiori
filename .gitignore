@@ -22,3 +22,7 @@ __pycache__/
 *.key
 .DS_Store
 Thumbs.db
+
+**/notifications.dat
+**/*.p12
+**/*.pfx

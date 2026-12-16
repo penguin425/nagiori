@@ -18,7 +18,7 @@ openssl = "0.10"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 hex = "0.4"
 ed25519-dalek = "2.2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
@@ -32,7 +32,8 @@ tempfile = "3"
 nagiori-trust = { path = "crates/trust" }
 nagiori-policy = { path = "crates/policy" }
 nagiori-wire = { path = "crates/wire" }
-
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ureq-proto = { version = "0.7.2", default-features = false, features = ["client"] }
 
 [profile.release]
 overflow-checks = true

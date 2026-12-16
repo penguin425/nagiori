@@ -150,7 +150,7 @@ pub fn document(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn publish(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn check_publish_path(path: &Path) -> Result<()> {
     ensure!(
         path.extension().is_some_and(|s| s == "json")
             && path
@@ -163,6 +163,11 @@ pub fn publish(path: &Path, value: &impl Serialize) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
+    Ok(())
+}
+
+pub fn publish(path: &Path, value: &impl Serialize) -> Result<()> {
+    check_publish_path(path)?;
     atomic(path, &document(value)?, WriteMode::Public)
 }
 
@@ -387,6 +392,27 @@ impl Store {
         );
         Ok(key)
     }
+    // Keep the short replay window separate from the signed-state checkpoint.
+    pub(crate) fn read_notifications(&self) -> Result<Option<Vec<u8>>> {
+        self.require_writer()?;
+        let path = self.dir.join("notifications.dat");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(Some(read_secret_file(&path)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn save_notifications(&self, bytes: &[u8]) -> Result<()> {
+        self.require_writer()?;
+        ensure!(bytes.len() <= MAX_DOCUMENT, "notification history full");
+        atomic(
+            &self.dir.join("notifications.dat"),
+            bytes,
+            WriteMode::Private,
+        )
+    }
+
     pub fn save(&self) -> Result<()> {
         self.require_writer()?;
         let bytes = serde_json::to_vec(&self.data)?;

@@ -1,0 +1,24 @@
+name = "nagiori-control"
+main = "src/ws.js"
+compatibility_date = "2026-02-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+NETWORK_ID = "lab"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nagiori-control"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[durable_objects.bindings]]
+name = "EVENTS"
+class_name = "NetworkEvents"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NetworkEvents"]
+
+[triggers]
+crons = ["0 * * * *"]

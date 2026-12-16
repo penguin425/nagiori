@@ -4,7 +4,7 @@
 
 **検証用の隔離環境を用意する。** この版ではデスクトップの通信エンジンもネットワーク設定に必要な管理権限で動作する。Linux版のような権限分離は未実装。実機での確認範囲は[検証記録](verification.md)に記載する。
 
-配布物の実行ファイルはWindows x64版が `bin\nagiori.exe`、macOS 13以降のApple Silicon版とIntel版が `bin/nagiori`。いずれもLinuxからのクロスビルドで、発行元によるコード署名とAppleの公証はない。OSのセキュリティ機能が起動を制限する場合は、信頼できるソースから対象OS上でビルドする。
+配布物の実行ファイルはWindows x64版が `bin\nagiori.exe`、macOS 13以降のApple Silicon版とIntel版が `bin/nagiori`。[GitHub Releases 用のビルド](release.md)は各対象OSで行う。発行元によるコード署名とAppleの公証はない。OSのセキュリティ機能が起動を制限する場合は、信頼できるソースから対象OS上でビルドする。
 
 ## 事前準備
 

@@ -1,5 +1,7 @@
 use super::*;
 
+mod properties;
+
 const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 250, 0, 2);
 const SERVER: Ipv4Addr = Ipv4Addr::new(10, 250, 0, 5);
 const SYN: u8 = 2;

@@ -4,6 +4,8 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 [基本設計書](docs/nagiori-design.md) · [設計書PDF](docs/nagiori-design.pdf) · [管理画面](docs/console.md) · [検証結果](docs/verification.md)
 
+[ダウンロード](https://github.com/penguin425/nagiori/releases) · [リリース手順とSHA-256の確認](docs/release.md) · [脆弱性の非公開報告](SECURITY.md)
+
 **隔離環境向けの検証版です。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。実際の業務ネットワークや機密データには使用しないでください。
 
 ## メッシュVPNの比較
@@ -25,7 +27,7 @@ nagiori の v3 では、管理者が署名した設定でも、**新たな通信
 
 ## Linuxでソースから始める
 
-Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。Linux x86-64版の実行には、OpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。以下の手順で、実行ファイルをこのリポジトリの `bin/` に配置できる。
+Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順でビルドした場合、実行時にOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。GitHub Releases の配布版と同様に OpenSSL を組み込む場合は、Perl と make を用意し、`cargo build` に `--features vendored-openssl` を追加する。
 
 ```sh
 git clone https://github.com/penguin425/nagiori.git

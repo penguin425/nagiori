@@ -13,6 +13,10 @@ publish = false
 name = "nagiori"
 path = "src/main.rs"
 
+[features]
+# CI and release runners may ship an OpenSSL without hybrid TLS groups.
+vendored-openssl = ["openssl/vendored"]
+
 [dependencies]
 openssl = "0.10"
 anyhow = "1"

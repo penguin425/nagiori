@@ -1,0 +1,215 @@
+name: CI and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: '1'
+
+jobs:
+  version:
+    if: github.event_name != 'push' || github.ref_type != 'tag' || (github.event.created && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check package version and release tag
+        id: check
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from scripts.package_release import release_version
+
+          env = os.environ
+          push_tag = env["GITHUB_EVENT_NAME"] == "push" and env["GITHUB_REF_TYPE"] == "tag"
+          tag = env["GITHUB_REF_NAME"] if push_tag else None
+          version = release_version(Path("Cargo.toml").read_bytes(), tag)
+          print(f"version={version}")
+          PY
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  audit:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install verified cargo-audit
+        run: |
+          cd "$RUNNER_TEMP"
+          tool=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$tool.tgz" -o audit.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum --check
+          tar -xzf audit.tgz "$tool/cargo-audit"
+          echo "$RUNNER_TEMP/$tool" >> "$GITHUB_PATH"
+      - name: Audit locked dependencies
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+
+          with open("Cargo.lock", "rb") as f:
+              packages = tomllib.load(f)["package"]
+          versions = [p["version"] for p in packages if p["name"] == "curve25519-dalek"]
+          rust = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
+          args = ["cargo", "audit"]
+          # For 4.1.3 only nightly enables the affected AVX-512 backend.
+          # https://rustsec.org/advisories/RUSTSEC-2026-0620
+          if versions == ["4.1.3"] and "-" not in rust:
+              print(f"::warning::RUSTSEC-2026-0620: curve25519-dalek 4.1.3 on stable {rust} uses the documented workaround.", flush=True)
+              args += ["--ignore", "RUSTSEC-2026-0620"]
+          subprocess.run(args, check=True)
+          PY
+
+  test:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check formatting and lint
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked --features vendored-openssl -- -D warnings
+      - name: Run workspace and loopback tests
+        run: |
+          cargo test --workspace --locked --features vendored-openssl
+          cargo test --locked --features vendored-openssl --bin nagiori -- --ignored
+      - name: Exercise packet properties with a fresh reproducible seed
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          NAGIORI_PACKET_CASES: '10000'
+          NAGIORI_PACKET_SEED: ${{ github.run_id }}
+        run: cargo test --locked -p nagiori-packet tests::properties
+      - name: Test packaging, local approval and console
+        run: |
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
+          cargo build --locked --features vendored-openssl
+          python3 -B tests/approval_demo.py target/debug/nagiori
+          python3 -B tests/console.py target/debug/nagiori
+
+  build:
+    needs: version
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Build, check CLI version and package
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          binary="target/$TARGET/release/nagiori"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="/c/Strawberry/perl/bin:$PATH"
+            binary="$binary.exe"
+          fi
+          cargo build --locked --release --features vendored-openssl --target "$TARGET"
+          actual=$("$binary" --version)
+          [[ "${actual%$'\r'}" == "nagiori $VERSION" ]]
+          python scripts/package_release.py --target "$TARGET" --version "$VERSION" --binary "$binary" --output dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [version, audit, test, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: publish-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      # Only handle archives here. Never check out or execute project code with write access.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: package-*
+          path: dist
+          digest-mismatch: error
+      - name: Verify complete set and publish GitHub Release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == "v$VERSION" ]]
+          base="nagiori-$VERSION"
+          files=()
+          collect() {
+            local file="package-$1/$base-$2"
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]] || { echo "Invalid archive: $file"; exit 1; }
+            mv -- "$file" "$base-$2"
+            files+=("$base-$2")
+          }
+          collect x86_64-unknown-linux-gnu linux-x86_64.tar.gz
+          collect x86_64-pc-windows-msvc windows-x86_64.zip
+          collect aarch64-apple-darwin macos-arm64.tar.gz
+          collect x86_64-apple-darwin macos-x86_64.tar.gz
+          sha256sum -- "${files[@]}" > "$base-SHA256SUMS.txt"
+          # Resolve both lightweight and annotated tags again after the builds.
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          if [[ "$ref" == tag\ * ]]; then
+            ref=$(gh api "repos/$GH_REPO/git/tags/${ref#tag }" --jq '.object.type + " " + .object.sha')
+          fi
+          [[ "$ref" == "commit $COMMIT" ]] || { echo "Release tag moved"; exit 1; }
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" --verify-tag --generate-notes --title "nagiori $VERSION" \
+            --notes "隔離環境向けの検証版です。Windows 版の Wintun DLL は別途用意してください。" \
+            "${flags[@]}" "${files[@]}" "$base-SHA256SUMS.txt"

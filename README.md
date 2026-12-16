@@ -4,15 +4,28 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 [基本設計書](docs/nagiori-design.md) · [設計書PDF](docs/nagiori-design.pdf) · [管理画面](docs/console.md) · [検証結果](docs/verification.md)
 
-管理者が署名したアクセス規則でも、各端末が受け入れた範囲を超える変更は、端末側の承認があるまで適用を止める。たとえば、グループへの追加だけで新たにSSHが通るようになる場合、送信元と接続先の両端がその差分を確認できる。権限の取り消しは追加承認なしで適用する。
+**隔離環境向けの検証版です。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。実際の業務ネットワークや機密データには使用しないでください。
 
-**隔離環境向けの検証版。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていない。実際の業務ネットワークや機密データには使用しない。Linux x86-64版はOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` を使用する。
+## メッシュVPNの比較
 
-Windows x64、macOS 13以降のApple Silicon・Intel向けにはクロスビルドしたCLIを用意した。実機接続と経路復元は未検証。デスクトップ版の準備と権限は[専用の手順](docs/desktop.md)を参照する。
+nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
+
+| 比較項目 | [nagiori 0.4.0・v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+|---|---|---|---|
+| 管理と設定配布 | 自前で署名し、設定ファイルを手動配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
+| アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
+| 直結できない場合 | [自前の中継](docs/relay.md)を使用。TCP と UDP の両方が必要 | [Peer Relay または DERP](https://tailscale.com/docs/reference/connection-types) で中継 | [Relay Service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) で中継 |
+| 量子耐性鍵交換 | P-384 ＋ ML-KEM-1024 が必須 | [両端が v1.106 以降](https://tailscale.com/docs/concepts/post-quantum-cryptography)で X25519 ＋ ML-KEM-768 を自動使用 | [実験機能](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23)で X25519 ＋ ML-KEM-1024 を選択可能 |
+| 相手が量子耐性鍵交換に未対応 | 接続を拒否 | 標準の WireGuard で接続 | 従来方式で接続。厳格モードでは拒否 |
+| 主な対応 OS | Linux で通信を検証。[Windows x64・macOS 13 以降](docs/desktop.md)はビルドのみ | Linux、Windows、macOS、iOS、Android | Linux、Windows、macOS、iOS、Android |
+
+2026年12月16日時点の公開資料と実装に基づきます。nagiori の比較対象は **`--pq auto` を指定した v3** です。省略時は v1 で、量子耐性鍵交換と権限拡大時の端末承認は無効です。
+
+[TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
 
 ## Linuxでソースから始める
 
-Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順で、実行ファイルをこのリポジトリの `bin/` に配置できる。
+Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。Linux x86-64版の実行には、OpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。以下の手順で、実行ファイルをこのリポジトリの `bin/` に配置できる。
 
 ```sh
 git clone https://github.com/penguin425/nagiori.git

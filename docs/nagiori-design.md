@@ -1,222 +1,226 @@
-# nagiori　セルフホスト型メッシュVPN 基本設計書
+# nagiori — Design of a self-hosted mesh VPN
 
-**設計レビュー用　｜　Rev. 0.4　｜　2026年12月16日**
+**English** · [日本語](nagiori-design.ja.md) · [PDF](nagiori-design.pdf)
 
-自宅や社内の端末を、既存のDNS・ファイアウォール・LANの経路を維持したまま接続する。管理者は端末と通信規則を承認し、各端末は受け取った設定と相手の身元を自分で検証する。
+> **Release update** — This revision predates the optional [signed configuration sync service](sync.md) included in v0.4.0. The first enrollment still requires manual verification.
 
-> **設計の判断基準**\
-> 配布サーバーを奪われても、攻撃者が自分の端末を参加させたり、SSHの許可範囲を広げたりできないこと。利用者は接続前にOSの変更点を確認できること。
+**For design review | Rev. 0.4 | December 16, 2026**
 
-### 検証版 v0.4.0 の焦点
+nagiori connects nodes at home or at work while preserving existing DNS settings, firewall rules and LAN routes. An administrator approves nodes and traffic rules. Each node independently verifies the configuration it receives and the identity of its peers.
 
-NAT配下の端末が中継経由で鍵を交換し、到達性を確認できたときにデータを直接送る。ローカル管理画面で権限変更を確認する。WindowsとmacOSは実機検証前の対象とする。
+> **Design criteria**\
+> An attacker who takes over the distribution server must still be unable to enroll a node or broaden SSH access. Users must be able to inspect proposed changes to their operating system before connecting.
 
-### 設計書の読み方
+### Focus of the v0.4.0 prototype
 
-| 章 | 内容 | 判断できること |
+Nodes behind NAT exchange keys through a relay and send data directly once they confirm reachability. The local management console lets administrators review permission changes. Testing on physical Windows and macOS systems is still pending.
+
+### How to read this document
+
+| Chapters | Topics | Questions addressed |
 |---|---|---|
-| 01–03 | 要件・構成・脅威モデル | 何を守り、何を信頼するか |
-| 04–06 | 端末登録・署名・失効 | 誰が参加を認め、いつ通信を止めるか |
-| 07–09 | パケット処理・ACL・Linux連携 | どの通信が通り、OSに何が残るか |
-| 10–12 | 接続経路・運用・実装 | 障害にどう対処し、権限をどう制限するか |
-| 13–15 | 受入試験・性能評価・開発計画 | 何を測り、次の段階へ進むか |
-| 16–18 | 互換方式・手動の鍵共有 | v1とv2の信頼条件と鍵の更新方法 |
-| 19–21 | 自動の鍵共有と権限の承認 | v3の接続条件と、端末ごとの判断基準 |
-| 22–23 | NAT越えと中継サーバー | どの経路を使い、何が中継側に見えるか |
-| 24–25 | 管理画面・Windows・macOS | 画面で可能な操作とOS別の検証範囲 |
+| 01–03 | Requirements, architecture and threat model | What do we protect, and what do we trust? |
+| 04–06 | Node enrollment, signatures and revocation | Who approves membership, and when must traffic stop? |
+| 07–09 | Packet processing, ACLs and Linux integration | Which packets get through, and what changes remain on the host? |
+| 10–12 | Network paths, operations and implementation | How do we handle failures and limit privileges? |
+| 13–15 | Acceptance tests, performance and development plan | What do we measure, and when can we move to the next stage? |
+| 16–18 | Compatibility modes and manual key distribution | What do v1 and v2 trust, and how do their keys rotate? |
+| 19–21 | Automatic key exchange and local approval | What does v3 require to connect, and what does each node approve? |
+| 22–23 | NAT traversal and relay servers | Which path carries traffic, and what can the relay see? |
+| 24–25 | Management console, Windows and macOS | What can operators do in the console, and what has been tested on each OS? |
 
-第01〜15章は目標仕様、第16〜25章は検証版の仕様。自動登録と配布APIは未実装で、署名文書は手動で配る。試験結果と未確認事項は同梱の `docs/verification.md` に記す。
+Chapters 01–15 describe the target design. Chapters 16–25 describe the prototype. In this revision, operators distribute signed documents manually. Automatic enrollment and the distribution API are still pending. See [the verification report](verification.md) for test results and open questions.
 
-## 01　対象範囲と要件
+## 01 Scope and requirements
 
-出発点は [「Tailscaleやめたい」](https://mq1.dev/entry/j7zvrsp48lb) に挙げられた運用上の問題である。記事の個別事象は再現試験の着眼点として扱う。特定バージョンの現行製品についての判定は行わない。
+The operational issues described in [“I want to stop using Tailscale”](https://mq1.dev/entry/j7zvrsp48lb) inspired this design. The individual reports guide our reproduction tests. This document makes no assessment of any particular current product version.
 
-### どこまでを初期版に含めるか
+### Scope of the initial release
 
-| 項目 | 初期版の要件 | 拡張段階で扱うこと |
+| Area | Initial requirements | Planned extensions |
 |---|---|---|
-| R1　名前解決 | OSのDNS設定を読み替えず、一般の問い合わせを中継しない | 専用ドメインのSplit DNS、EDNSとTCPの試験 |
-| R2　アドレス | 管理者がIPv4範囲を選択。端末ごとに /32。100.64.0.0/10 の一括制限なし | IPv6の /128 と重複検出 |
-| R3　ホスト制御 | TUNと必要な端末経路のみ。既存FW、NAT、fwmark、既定経路を変更しない | SOCKS5・SSH用Proxy、明示同意式のManagedモード |
-| R4　MTU | 明示値を検証し、外側の経路に収まらない場合は理由を返す | 経路ごとの探測と再評価 |
-| R5　アクセス制御 | 順序付きAllow / Deny、未一致は拒否。両端で強制 | ルール変更の影響を管理画面で可視化 |
-| R6　認証と運用 | 外部SSO不要。ローカル管理CLI、端末鍵、署名付き承認 | Passkey、任意のOIDC、Web管理 |
-| R7　接続性 | WireGuardはUDPで直接接続。v3は鍵共有にTCPも使用 | NAT越えと暗号化中継、自動切替 |
-| R8　検証可能性 | クライアント・配布・署名ツールを含めてOSS化する方針 | 再現可能ビルドと第三者監査 |
+| R1 Name resolution | Preserve the OS DNS configuration and leave general queries with the existing resolver | Split DNS for a dedicated domain, tests for EDNS and TCP |
+| R2 Addressing | Let administrators choose the IPv4 range. Assign a /32 to each node. Apply no blanket restriction to 100.64.0.0/10 | IPv6 /128 addresses and overlap detection |
+| R3 Host networking | Manage only the TUN interface and required peer routes. Leave existing firewall rules, NAT, fwmark and the default route unchanged | A proxy for SOCKS5 and SSH, an opt-in Managed mode |
+| R4 MTU | Validate the configured value and explain why a value exceeds the outer path's capacity | Probe each path and reassess it when conditions change |
+| R5 Access control | Evaluate ordered allow and deny rules at both endpoints. Deny unmatched traffic | Show the impact of rule changes in the management console |
+| R6 Authentication and operations | Support a local administration CLI, node keys and signed approvals without requiring external SSO | Passkeys, optional OIDC and web administration |
+| R7 Connectivity | Use direct UDP connections for WireGuard. In v3, also use TCP for key exchange | NAT traversal, relaying of encrypted traffic and automatic path selection |
+| R8 Verifiability | Plan to release the client, distribution service and signing tools as open source | Reproducible builds and independent audits |
 
-### 最初の利用条件
+### Initial deployment assumptions
 
-小規模な単一組織、Linux、単一ネットワーク、内外ともIPv4を前提とする。v1・v2は各ペアで少なくとも片側に固定UDP待受先が必要。v3の条件は第19〜20章と第22〜23章に示す。接続に失敗した場合は最後に成功した処理と確認項目を示す。
+The initial design assumes a small organization, a single network, Linux hosts and IPv4 both inside and outside the tunnel. In v1 and v2, at least one peer in each pair must listen at a fixed UDP endpoint. Chapters 19–20 and 22–23 describe the requirements for v3. On connection failure, report the last successful step and suggest checks for the operator.
 
-> **初期版の境界**\
-> NAT越えの試作には中継先へのTCPとUDPの疎通が必要。インターネット出口、LANの代理転送、L2ブリッジは初期版で無効とし、設定でも有効化できない。
+> **Limits of the initial release**\
+> The NAT traversal prototype requires both TCP and UDP reachability to the relay. The initial release disables internet exit nodes, forwarding on behalf of a LAN and Layer 2 bridging. Configuration cannot enable them.
 
-## 02　全体構成と信頼境界
+## 02 Architecture and trust boundaries
 
-管理者が承認した設定を配る経路と、端末間でデータを運ぶ経路を分ける。定常時のアプリ通信は管理サーバーを経由しない。
+Separate the path used to distribute administrator-approved configurations from the path carrying data between nodes. Under normal operation, application traffic bypasses the management server.
 
 ```mermaid
 flowchart TB
-    O["所有者の署名端末（オフライン）"] -->|署名済み設定を移送| L["更新サービス"]
-    L -->|設定と期限証明を発行| C["配布サーバー"]
-    C -.->|各端末が署名検証| A["端末 A"]
-    C -.->|各端末が署名検証| B["端末 B"]
+    O["Owner's offline signing machine"] -->|Transfer signed configuration| L["Renewal authority"]
+    L -->|Publish manifest and lease| C["Distribution server"]
+    C -.->|Node verifies signatures| A["Node A"]
+    C -.->|Node verifies signatures| B["Node B"]
     A <-->|WireGuard / UDP| B
-    A <-.-> R["中継（任意）"]
+    A <-.-> R["Optional relay"]
     R <-.-> B
 ```
 
-### Linux端末内の役割
+### Roles on a Linux node
 
-| 主体 | 許可する処理 | 制限と分離 |
+| Component | Permitted operations | Restrictions and isolation |
 |---|---|---|
-| CLI | 状態照会、変更計画の表示、接続と停止の要求 | Unixソケットの相手UIDを検証。閲覧権限と操作権限を分ける |
-| 制御エージェント | HTTPSで申請・更新。設定を隔離して受信 | 非特権。WireGuard秘密鍵とTUNのFDを渡さない |
-| 通信エンジン | 署名・期限の独立検証、WireGuard、ACL、TUNとUDPの入出力 | 専用UID。秘密鍵と復号データを扱うため信頼対象に含める |
-| ネットワークヘルパー | TUN作成、FDの引き渡し、限定した経路の適用・撤去 | 専用の小さなプロセスに CAP_NET_ADMIN を限定。汎用シェルを持たせない |
+| CLI | Query status, display planned changes and request a connection or shutdown | Verify the peer UID on the Unix socket. Separate read access from permission to perform operations |
+| Control agent | Submit requests and fetch updates over HTTPS. Keep incoming configurations isolated until verified | Run without privileges. Never give the agent the WireGuard private key or TUN file descriptor |
+| Packet engine | Independently verify signatures and expiry, run WireGuard, enforce ACLs and handle TUN and UDP I/O | Run under a dedicated UID. This component is trusted because it handles private keys and decrypted data |
+| Network helper | Create the TUN interface, pass its file descriptor to the engine and add or remove a limited set of routes | Confine `CAP_NET_ADMIN` to a small dedicated process. Provide no general-purpose shell |
 
-### サーバーの分離
+### Server isolation
 
-配布サーバーは端末申請、公開情報、署名済み文書を保存する。更新サービスは所有者が承認した最新世代を別の管理領域で保持する。配布側のデータベースや管理者資格情報を共有しない。各端末には所有者公開鍵を事前に固定する。
+The distribution server stores enrollment requests, public information and signed documents. The renewal authority maintains the latest generation approved by the owner in a separate administrative domain. The two services have separate databases and administrator credentials. Each node pins the owner's public key in advance.
 
-> **障害が及ぶ範囲**\
-> 配布停止中も、検証済みの設定が有効な間は既知の端末間で通信できる。管理系の停止が長引くと、期限到来時に既存通信を含めて停止する。
+> **Impact of an outage**\
+> Known nodes can continue communicating during a distribution outage while their verified configuration remains valid. If the control plane stays unavailable until expiry, all traffic stops, including established connections.
 
-## 03　脅威モデルと保護の限界
+## 03 Threat model and limits of protection
 
-守る対象はアプリの通信内容、端末秘密鍵、参加者と権限の対応、ホストの既存設定。通信相手、配布サーバー、将来の中継サーバーから届くデータは検証前に信用しない。
+The design protects application traffic, node private keys, the mapping between members and permissions, and existing host settings. Treat data from peers, the distribution server and any future relay as untrusted until verified.
 
-| 想定する事象 | 防御の根拠 | 残るリスク |
+| Threat | Protection | Residual risk |
 |---|---|---|
-| 経路上の盗聴・改ざん | 端末間はWireGuard、制御は証明書を検証するTLS 1.3 | 時刻、相手の外側IP、通信量の観測や通信妨害 |
-| 配布サーバーの侵害 | 固定した所有者鍵で署名を検証。更新鍵にも独立した検証を要求 | 構成・公開鍵の流出、更新の隠蔽、期限まで旧権限が残る |
-| 正規端末の侵害 | 受信側でピア鍵と送信元IPを照合し、宛先・サービスを制限 | 侵害端末に既に許したサービスの利用 |
-| 期限証明の発行鍵が流出 | 所有者が署名した構成と委任期限を端末で検証 | 未更新の端末で旧設定が委任期限まで延命され得る |
-| 所有者鍵の流出 | オフライン保管、暗号化バックアップ、署名前に差分照合 | 信頼の起点が失われる。外部経路で再設定が必要 |
-| ホストのroot・カーネル・通信エンジンの侵害 | 権限分離、更新、鍵失効で他端末への影響を限定 | 当該端末の平文・鍵・ACLの完全性は保証できない |
-| 大量の接続要求 | 受信サイズ、キュー、フロー数、端末ごとの処理量に上限 | 回線自体の飽和とサービス停止 |
+| Interception or tampering in transit | WireGuard between nodes and TLS 1.3 with certificate verification for control traffic | Observers can see timing, outer peer IP addresses and traffic volume. They can also disrupt communication |
+| Compromised distribution server | Verify signatures against the pinned owner key and independently verify the renewal key | Exposure of configuration data and public keys, withheld updates and continued use of old permissions until expiry |
+| Compromised enrolled node | Match the peer key to the source IP at the receiver and restrict destinations and services | The compromised node can use services it already has permission to access |
+| Leaked lease signing key | Each node verifies the owner-signed configuration and the expiry of the delegation | Nodes that have missed an update may continue using an old configuration until the delegation expires |
+| Leaked owner key | Keep the key offline, encrypt backups and check changes before signing | Loss of the trust anchor requires reconfiguration through an independent channel |
+| Compromised host root account, kernel or packet engine | Limit the impact on other nodes through privilege separation, updates and key revocation | The affected node can no longer guarantee the integrity of its plaintext, keys or ACLs |
+| Excessive connection requests | Limit input sizes, queue lengths, flow counts and work per node | Link saturation and service outages remain possible |
 
-### 通信許可に必要な条件
+### Conditions for allowing traffic
 
-1. ネットワークIDと署名者が、初期登録時に固定した値と一致する。
-2. 設定と期限証明が対応し、有効期間内であり、保存済みの世代より古くない。
-3. 自端末と相手がともに承認され、認証済みの相手と仮想IPが一致する。
-4. 送信側・受信側の両方で該当フローが許可される。解析や判定に失敗した通信は破棄する。
+1. The network ID and signer match the values pinned at enrollment.
+2. The manifest and lease match, are both valid and use a generation at least as recent as the stored generation.
+3. Both the local node and the peer are approved. The authenticated peer matches its assigned virtual IP.
+4. Both endpoints permit the flow. Drop packets if parsing or policy evaluation fails.
 
-> **保証の対象**\
-> ACLの適用範囲はVPNを通過する通信。物理LANから到達できるサービスや、VPN停止後にOSが選ぶ経路は第09章の別の対策を必要とする。
+> **Scope of protection**\
+> ACLs cover traffic passing through the VPN. Services reachable over the physical LAN and routes the OS selects after the VPN stops require the additional measures in Chapter 09.
 
-## 04　初回登録と管理API
+## 04 Initial enrollment and management API
 
-端末登録には「申請を送る権限」と「VPNに参加する権限」がある。招待情報は前者だけを与える。管理者は所有者の署名端末で、申請した端末の鍵と付与する権限を確認する。
+A node needs separate permissions to submit an enrollment request and to join the VPN. An invitation grants permission to apply. An administrator uses the owner's signing machine to review the applicant's keys and proposed permissions.
 
-### 初回参加の手順
+### Enrolling a node
 
-1. **信頼の起点を固定する。** 所有者はネットワークIDと署名鍵を生成する。鍵の組合せは第16章に従う。端末管理者は配布URL、TLSの信頼情報、所有者公開鍵の指紋を、既に信頼する別経路で照合する。配布サーバーからの鍵の上書きは受け付けない。
-2. **端末内で鍵を作る。** 通信エンジンがWireGuard鍵、制御エージェントがクライアントTLS鍵を生成する。秘密鍵は別の保護領域に保存し、申請には公開情報だけを含める。
-3. **申請する。** 一度限りの招待を標準入力または保護されたファイルから読み込む。有効期間は10分を初期値とし、サーバーはダイジェストを保存して使用済み処理を原子的に行う。
-4. **公開鍵を照合する。** 端末に表示したネットワークID、両公開鍵、申請IDをまとめた指紋を、所有者が別経路で照合する。署名ツール上で仮想IP、所属グループ、既存ACLへの影響を確認する。
-5. **承認する。** 所有者が新世代へ署名し、独立した更新サービスに移送する。端末は新設定に自分の鍵の組が含まれるまで待機する。相手がWireGuard秘密鍵を持つことはハンドシェイクで確認する。
+1. **Pin the trust anchor.** The owner generates a network ID and signing keys using the key combinations in Chapter 16. The node administrator checks the distribution URL, TLS trust information and fingerprint of the owner's public key over an independent channel they already trust. The node rejects attempts by the distribution server to replace the pinned key.
+2. **Generate keys locally.** The packet engine generates the WireGuard key pair. The control agent generates the TLS client key pair. Store the private keys in separate protected locations and include only public information in the request.
+3. **Submit the request.** Read a single-use invitation from standard input or a protected file. Its default lifetime is 10 minutes. The server stores a digest and marks the invitation as used in an atomic operation.
+4. **Verify the public keys.** The node displays a combined fingerprint of the network ID, both public keys and the request ID. The owner checks it over an independent channel, then reviews the virtual IP, group memberships and impact on existing ACLs in the signing tool.
+5. **Approve enrollment.** The owner signs a new generation and transfers it to the independent renewal authority. The node waits for a configuration containing its pair of public keys. The WireGuard handshake confirms that the peer holds the corresponding private key.
 
-### 制御APIの最小構成案
+### Proposed minimum control API
 
-| 操作 | 認証と入力 | 応答と制約 |
+| Operation | Authentication and input | Response and constraints |
 |---|---|---|
-| POST /v1/joins | サーバー認証TLS、招待、証明書署名要求、WG公開鍵 | 申請IDと申請用クライアント証明書。ここでは通信不可 |
-| GET /v1/me | 相互TLS、クライアント公開鍵に紐づく申請 | 自身の審査状態のみ。拒否時は再申請 |
-| GET /v1/snapshot | 相互TLS、サーバー側でも承認済み鍵を確認 | 署名済み設定と期限証明の組。未承認は403 |
-| POST /v1/publish | 更新サービス専用の相互TLSと署名済み文書 | 世代を条件に一括反映。同一内容の再送は冪等 |
+| POST /v1/joins | Server-authenticated TLS, invitation, certificate signing request and WireGuard public key | Return a request ID and an enrollment client certificate. VPN traffic remains disabled |
+| GET /v1/me | Mutual TLS and the request associated with the client's public key | Return only that client's review status. A rejected client must apply again |
+| GET /v1/snapshot | Mutual TLS. The server also checks that the client key is approved | Return a snapshot containing the signed manifest and lease. Return 403 for an unapproved key |
+| POST /v1/publish | Mutual TLS reserved for the renewal authority and signed documents | Apply the update atomically subject to a generation check. Repeating the same submission is idempotent |
 
-配布用CAが発行する証明書はAPIの認証用。所有者の承認を代行できない。通常の証明書更新では登録済みの同じ鍵で所持を証明する。鍵交換時には再承認が必要。管理者の招待発行・承認操作はローカルCLIに限定する。
+Certificates issued by the distribution service's CA authenticate API clients. The owner retains exclusive authority to approve membership. Routine certificate renewal requires proof of possession of the same enrolled key. Replacing the key requires fresh approval. Administrators can issue invitations and approve requests only through the local CLI.
 
-## 05　署名付き設定と期限証明
+## 05 Signed manifests and leases
 
-ポリシーを変更する権限は所有者が保持する。日々の有効期限の更新は独立したサービスに委任し、所有者が毎日署名端末を起動する負担を避ける。
+The owner retains the authority to change policy. Delegating routine lease renewal to an independent service lets the owner keep the signing machine offline between approvals.
 
-### 2種類の署名文書
+### Two signed documents
 
-| 文書 | 署名者と主要フィールド | 検証条件 |
+| Document | Signer and main fields | Verification criteria |
 |---|---|---|
-| 設定本体 | 所有者。種別、版、ネットワークID、世代、発効・失効時刻、更新公開鍵、端末一覧、ACL | 所有者鍵を固定。承認期間は最長30日。同一世代の内容は不変 |
-| 期限証明 | 更新サービス。種別、版、ネットワークID、世代、設定本体のSHA-256、発行・失効時刻 | 対応する本体の更新鍵、世代、ハッシュが一致。最長24時間かつ本体期限以内 |
+| Configuration manifest | Owner. Document type, version, network ID, generation, effective and expiry times, renewal public key, node list and ACL | Pin the owner key. Approval lasts at most 30 days. The contents of a generation are immutable |
+| Lease | Renewal authority. Document type, version, network ID, generation, SHA-256 digest of the manifest, issue and expiry times | Verify the signature with the renewal key in the manifest and match the generation and digest. The lease lasts at most 24 hours and expires no later than the manifest |
 
-端末一覧は端末ID、WireGuard公開鍵、制御公開鍵の指紋、仮想IP、グループ、固定の接続先（待受端末のみ）を含む。失効後の仮想IPは台帳に残し、別端末に再割り当てしない。ID・鍵・IPの重複、未定義グループ、未知の権限、解釈できない版を含む設定は全体を拒否する。初期版では全参加端末に一覧を配るため、端末間で構成情報が見える。
+Each node entry includes its ID, WireGuard public key, control key fingerprint, virtual IP, groups and a fixed endpoint for nodes that listen for connections. Retain revoked virtual IPs in the address registry and never reassign them to another node. Reject the entire configuration for duplicate IDs, keys or IPs, undefined groups, unknown permissions or an unsupported version. In the initial release, every member receives the entire node list, so members can see one another's configuration details.
 
-### 署名対象を一意にする
+### Defining the exact bytes to sign
 
-- 第08章のYAMLは仕様例。検証版の入力はJSON。重複キー、未知フィールド、別名参照、型の暗黙変換を拒否し、検証した内容を署名前に再表示する。
-- 検証版は種別と版を含む固定順のJSON配列に署名し、同じバイト列からSHA-256を計算する。署名方式は登録時に固定する（第16・19章）。将来のCBOR / COSE移行は別の文書版として扱う。
-- 受信時はサイズと構造の上限を確認し、署名を検証した同じバイト列だけを解釈する。文書が指定する任意の公開鍵や暗号方式は受け入れない。
+- The YAML in Chapter 08 illustrates the policy format. The prototype takes JSON as input. Reject duplicate keys, unknown fields, alias references and implicit type conversions. Display the validated contents again before signing.
+- The prototype signs a JSON array in a fixed order that includes the document type and version. It computes SHA-256 over the same bytes. Pin the signature scheme at enrollment as described in Chapters 16 and 19. A future migration to CBOR and COSE requires a separate document version.
+- Enforce limits on size and structure before processing incoming documents. Interpret only the exact bytes whose signature was verified. Reject arbitrary public keys or algorithms selected by the document.
 
-### 更新と可用性の判断
+### Renewal and availability
 
-更新サービスは所有者から移送された最新世代だけを永続保持し、受領時と以後6時間ごとに期限証明を発行する。配布サーバーの指示で旧世代を再発行しない。端末は60秒間隔を基準に取得し、混雑を避けるため間隔を少しずらす。
+The renewal authority durably stores only the most recent generation transferred by the owner. It issues a lease on receipt and every six hours thereafter. It refuses requests from the distribution server to reissue leases for earlier generations. Nodes poll about every 60 seconds, adding jitter to spread the load.
 
-> **運用コスト**\
-> 30日以内に所有者の再署名が必要になる。満了7日前・24時間前に警告する。証明の有効期間を短くすると、失効の遅れを抑えられる一方、管理系の障害で通信が止まりやすくなる。
+> **Operational cost**\
+> The owner must sign again within 30 days. Warn the owner seven days and 24 hours before expiry. Shorter leases reduce revocation delays and increase the chance that a control plane outage will interrupt traffic.
 
-## 06　設定の適用と失効
+## 06 Applying configurations and revoking access
 
-受け取った設定は検証、永続化、反映の順に扱う。適用中にプロセスが終了しても、古い許可へ戻らないことを優先する。
+Verify each incoming configuration, persist it and then apply it. A process failure during activation must never restore earlier permissions after the node has accepted a new generation.
 
-### 端末の状態と動作
+### Node states and behavior
 
-| 状態 | きっかけ | 通信と復旧 |
+| State | Trigger | Traffic and recovery |
 |---|---|---|
-| 未参加・審査中 | 信頼情報なし、または承認待ち | 登録系のみ。TUNとピアを有効にしない |
-| 有効 | 署名、期限、自分の登録、経路の検証に成功 | 許可フローを転送し、次回の更新を予約 |
-| 更新待ち | 配布停止、破損文書、古い世代の受信 | 有効な手元の設定だけを期限まで使用。期限を延ばさない |
-| 適用停止 | 新世代の反映、競合、保存失敗、更新APIの403 | 即時に転送を停止。403だけでは失効を確定せず、認証と設定の再取得が成功するまで停止 |
-| 期限切れ・時刻不明 | 期限到来、再起動後に時刻を検証できない | 既存通信も停止。時刻と新しい証明を検証後に復帰 |
-| 離脱・失効 | 有効な新世代で自端末の除外を確認 | セッションと経路を撤去。再承認まで接続しない |
+| Unenrolled or under review | Trust information is missing or approval is pending | Allow only enrollment traffic. Keep the TUN interface and peers inactive |
+| Active | Signatures, validity periods, local membership and routes pass verification | Forward permitted flows and schedule the next update |
+| Awaiting an update | Distribution outage, damaged document or older generation received | Use the valid local configuration until it expires. Keep its original deadline |
+| Forwarding suspended | Applying a new generation, a conflict, a storage failure or an HTTP 403 from the update API | Stop forwarding immediately. A 403 alone cannot establish revocation. Resume only after successful authentication and configuration retrieval |
+| Expired or time unknown | A deadline passes or the node cannot establish a trustworthy time after restart | Stop existing traffic too. Resume after verifying the time and a fresh lease |
+| Removed or revoked | A valid newer generation excludes the local node | Remove sessions and routes. Require renewed approval before connecting |
 
-### 巻き戻しと部分適用を防ぐ
+### Preventing rollback and partial updates
 
-1. ネットワークごとに最高世代、設定ハッシュ、最新の証明発行時刻を保持する。低い世代、同世代の別内容、同世代で古い証明は拒否する。同一文書の再受信で残り時間を戻さない。
-2. 正当な新世代を検証したら転送を一時停止し、待ち行列を破棄する。新しい最低許容世代と署名文書を一括で耐久保存した時点を受理とする。ピア、ACL、経路を整合させて再開する。異常終了時は新たな取得と検証が済むまで閉じる。
-3. 有効期限は本体と証明の早い方。絶対時刻とサスペンドを含む CLOCK_BOOTTIME を併用し、巻き戻しで期限を延ばさない。復帰時は送受信前に確認する。保存状態の消失やVM復元時は別経路で最新世代を再確認する。
+1. For each network, retain the highest generation, the manifest digest and the latest lease issue time. Reject lower generations, different content for the same generation and older leases for the same generation. Replaying a document must never reset its remaining lifetime.
+2. After verifying a new generation, pause forwarding and discard queued packets. The node accepts the generation when it durably saves the new minimum generation and the signed documents in one atomic operation. Reconcile peers, ACLs and routes before resuming. After a crash, keep forwarding disabled until a fresh retrieval and verification succeed.
+3. Use the earlier of the manifest and lease expiry times. Check both wall-clock time and `CLOCK_BOOTTIME`, which includes time spent suspended, to prevent clock rollback from extending validity. Check again on resume before sending or receiving. If saved state is lost or a VM is restored, reconfirm the latest generation over an independent channel.
 
-### 失効例　管理端末を紛失した場合
+### Revocation example for a lost administrator laptop
 
-09:00 に旧証明が発行され、09:05 にその端末を除く新世代が更新サービスで確定したとする。受信した端末は該当ピア、鍵状態、既存フローを破棄する。配布を妨害された端末では、最長で翌日09:00まで旧許可が残り得る。緊急時は接続先でもアカウントを無効化し、セッションを切断する。
+Suppose the renewal authority issued the previous lease at 09:00 and committed a new generation excluding the laptop at 09:05. Nodes that receive the update discard the peer, its key state and its existing flows. A node cut off from distribution could retain the old permissions until 09:00 the next day. In an emergency, also disable the account and terminate its sessions at the destination.
 
-## 07　通信エンジンとパケット処理
+## 07 Packet engine and packet processing
 
-Rustで制御とパケット処理を組み立て、暗号化とハンドシェイクは既存のユーザー空間WireGuard実装に委ねる。相互接続性、保守状況、ライセンス、鍵の扱い、復号後に認証済みピアを識別できることを採用条件とする。
+Implement the control and packet processing logic in Rust. Use an existing userspace WireGuard implementation for encryption and handshakes. Evaluate interoperability, maintenance, licensing, key handling and the ability to identify the authenticated peer after decryption.
 
-### パケットの通過順序
+### Packet processing order
 
 ```text
-送信   アプリ → Linux → TUN読取 → 送信元と宛先を検証 → 送信ACL
-                                             → WireGuard暗号化 → UDP
-受信   UDP → WireGuard認証・復号 → ピア鍵と送信元IPを照合
-       → 自端末宛を確認 → 受信ACL → TUN書込 → Linux → アプリ
+Outbound   App → Linux → read TUN → validate source and destination → outbound ACL
+           → WireGuard encryption → UDP
+Inbound    UDP → WireGuard authentication and decryption → match peer key to source IP
+           → verify local destination → inbound ACL → write TUN → Linux → app
 ```
 
-- **送信時**　送信元が自分の仮想IPで、宛先が署名済みの単一ピアに対応することを要求する。転送されたLANのパケットや外部宛のパケットを受け入れない。
-- **受信時**　ピアごとに固有の /32 を割り当てる。相手が別端末のIPを名乗る場合や、ホストのLAN側IP、ループバック、別のピアを宛先にする場合はTUNへ書く前に破棄する。
-- **入力検証**　初期版の内側パケットはIPv4のTCP・UDPに限定。長さ不整合、IPオプション、断片、未知のプロトコルを拒否する。標準のpingは対象外で、診断はハンドシェイク時刻と許可済みサービスへの接続確認で行う。
+- **Outbound traffic.** Require the local virtual IP as the source and exactly one peer in the signed manifest as the destination. Reject packets forwarded from the LAN and packets destined for external addresses.
+- **Inbound traffic.** Assign each peer a unique /32. Before writing to the TUN interface, drop packets that claim another node's IP or target the host's LAN address, a loopback address or another peer.
+- **Input validation.** The initial release carries only TCP and UDP over IPv4 inside the tunnel. Reject inconsistent lengths, IP options, fragments and unknown protocols. Standard ping is outside the scope of this release. For diagnostics, inspect the last handshake time and test a connection to a permitted service.
 
-### 戻り通信と更新時の扱い
+### Reply traffic and configuration changes
 
-新規TCPは開始側のSYN、UDPは最初のデータグラムをACLで評価する。許可後は送受信IP・ポート、プロトコル、ピアID、開始方向、設定世代を記録し、対応する逆方向だけを応答として扱う。TCPは状態遷移を確認し、UDPの応答許可は無通信30秒で閉じる。
+Evaluate the initiating SYN of each new TCP flow and the first datagram of each UDP flow against the ACL. For an allowed flow, record the source and destination IPs and ports, protocol, peer ID, initiating direction and configuration generation. Treat only traffic matching the reverse direction as a reply. Check TCP state transitions and close the UDP reply window after 30 seconds of inactivity.
 
-フロー表は総数とピアごとの上限を設定する。上限時は未追跡の新規通信を拒否する。初期版では世代変更時にフロー表を全消去するため、許可が継続するTCP接続にも再接続が必要になる。期限証明だけの更新では切断しない。
+Limit the total number of flows and the number per peer. At capacity, reject new untracked flows. The initial release clears the entire flow table on a generation change. Even TCP connections that remain permitted must reconnect. A lease-only renewal preserves existing connections.
 
-> **実装上の注意**\
-> 復号とTUNの間に必ず検証点を置く。利用ライブラリが自動でTUNに書き込む構成では、この設計の受信ACLを強制できない。
+> **Implementation constraint**\
+> Always validate incoming packets between decryption and the TUN write. A library that writes decrypted packets directly to TUN would bypass the inbound ACL.
 
-## 08　アクセス制御の具体例
+## 08 Access control example
 
-ACLは上から順に調べ、最初に一致した規則で判定を確定する。既定動作は拒否に固定する。規則が空なら全拒否、必須項目が欠けた文書は無効とする。グループは署名済みの所属情報から解決する。
+Evaluate the access control list (ACL) from top to bottom. The first matching rule determines the decision. The default action is always deny. An empty rule list denies all traffic. A missing required field invalidates the document. Resolve groups from the signed membership information.
 
-### 3台の接続例
+### Three-node network
 
-| 端末 | 仮想IP | 所属グループ | 役割 |
+| Node | Virtual IP | Group | Role |
 |---|---|---|---|
-| admin | 10.250.0.2 | trusted | 管理用ノートPC |
-| laptop | 10.250.0.3 | users | 一般端末 |
-| server | 10.250.0.5 | servers | SSH・HTTPSの提供元 |
+| admin | 10.250.0.2 | trusted | Administrator laptop |
+| laptop | 10.250.0.3 | users | General-purpose client |
+| server | 10.250.0.5 | servers | SSH and HTTPS server |
 
 ```yaml
 policy:
@@ -243,22 +247,22 @@ policy:
       port: 443
 ```
 
-### 判定結果
+### Decisions
 
-| 新規通信 | 判定 | 理由 |
+| New flow | Decision | Reason |
 |---|---|---|
-| admin → server　TCP 22 | 許可 | ssh-admin が最初に一致 |
-| laptop → server　TCP 22 | 拒否 | ssh-deny が一致 |
-| laptop → server　TCP 443 | 許可 | web が一致 |
-| server → laptop　TCP 443 | 拒否 | 新規の逆方向には許可規則がない |
+| admin → server, TCP 22 | Allow | `ssh-admin` matches first |
+| laptop → server, TCP 22 | Deny | `ssh-deny` matches |
+| laptop → server, TCP 443 | Allow | `web` matches |
+| server → laptop, TCP 443 | Deny | No rule permits a new connection in the reverse direction |
 
-記事の「SSH以外を公開」も表現できる。最後の規則を `protocol: any` に変えてportを省けば、対象サーバーで対応する全プロトコルを許可する。先に一致したSSH拒否は維持される。上の初期例では公開範囲をHTTPSに絞った。
+The example limits general access to HTTPS. To implement the article's policy of opening all services except SSH, change the last rule to `protocol: any` and omit `port`. This allows all supported protocols on the target servers while preserving the earlier SSH denial wherever it matches.
 
-## 09　Linuxの設定変更と復元
+## 09 Linux network changes and cleanup
 
-初期版のMinimalモードでは仮想インターフェース、自己アドレス、相手ごとの経路だけを管理する。既存のパケットフィルターは尊重し、通信が遮断されても許可規則を自動挿入しない。
+In the initial release, Minimal mode manages only the virtual interface, the local address and per-peer routes. It respects existing packet filters and never inserts an allow rule automatically when those filters block traffic.
 
-### 接続前に見せる変更計画
+### Previewing changes before connecting
 
 ```text
 $ nagiori up --dry-run
@@ -271,426 +275,426 @@ network  lab       generation  42       node  admin
 conflicts  0       apply  no
 ```
 
-### 適用手順と競合検出
+### Applying changes and checking for conflicts
 
-1. **観測する。** Netlinkで既存リンク、ローカルアドレス、経路、ポリシールールを照合する。明示経路との重複、予約アドレス、外側の接続先がトンネルへ戻る構成、判断不能なVRFなどは対象を示して停止する。
-2. **限定する。** ヘルパーはローカルで許可した範囲と署名済み端末一覧を独立に検証する。既存インターフェース名は流用しない。TUNを非永続で作成し、FDを通信エンジンに引き渡す。経路の追加は排他作成とする。
-3. **再確認する。** 適用直前に差分を再計算する。計画が変わった場合は再確認まで中止する。追加後に経路選択を確認し、途中失敗時は今回作成したリソースだけを逆順で戻す。
-4. **撤去する。** リンク識別子、作成記録、経路属性を照合し、一致する自分の設定だけを削除する。外部の変更は残して通知する。起動時に異常終了の残存物を検査する。
+1. **Inspect the host.** Use Netlink to inspect links, local addresses, routes and policy routing rules. Report the affected resource and stop if a proposed route overlaps an explicit route, an address is reserved, the outer endpoint would route back into the tunnel or a VRF makes routing ambiguous.
+2. **Limit changes.** The helper independently verifies the locally approved address ranges and signed node list. Never reuse the name of an existing interface. Create a nonpersistent TUN interface and pass its file descriptor to the packet engine. Use exclusive creation when adding routes.
+3. **Recheck the plan.** Recalculate the changes immediately before applying them. If the plan has changed, pause for another review. Verify route selection after adding routes. On partial failure, undo only the resources created in this operation, in reverse order.
+4. **Clean up.** Check link identifiers, creation records and route attributes before removing anything. Delete only matching resources created by nagiori. Preserve and report external changes. Check for resources left behind by a crash at startup.
 
-### ホスト側の2つの限界
+### Two limits of host isolation
 
-**別インターフェースからの到達**　Linuxは別NICから仮想IP宛に届いた通信をローカル配送し得る。全アドレス待受のサービスも含め、VPN限定公開にはホストFWの入力インターフェース制限や専用ネットワーク名前空間を併用する。
+**Traffic arriving through another interface.** Linux can deliver traffic addressed to a virtual IP locally even when it arrives on a different network interface. To restrict a service to the VPN, including services listening on all addresses, use host firewall rules that restrict the incoming interface or run the service in a dedicated network namespace.
 
-**停止後の平文送信**　TUNの消失後、通常経路に切り替わる可能性がある。厳密な漏えい防止が必要なアプリは、VPN経路しか持たない名前空間で動かす。Minimal単独でキルスイッチは保証しない。
+**Plaintext traffic after shutdown.** If the TUN interface disappears, the OS may fall back to an ordinary route. Run applications that require strict leak prevention in a namespace with only VPN routes. Minimal mode alone cannot guarantee a kill switch.
 
-## 10　経路選択・MTU・名前解決
+## 10 Path selection, MTU and name resolution
 
-直接接続を優先する。経路が変わっても端末ID、WireGuardの相手鍵、適用するACLは変えない。相手の外側IPは到達先を見つけるための情報で、身元を証明する情報には使わない。
+Prefer direct connections. Preserve the node ID, WireGuard peer key and applicable ACL across path changes. Use the peer's outer IP only to find a reachable endpoint. Authenticate the peer independently.
 
-### 直接接続から中継への拡張目標
+### Extending direct connectivity with relays
 
-| 段階 | 動作 | 失敗時の扱い |
+| Stage | Behavior | Failure handling |
 |---|---|---|
-| 初期版 | NAT側から承認済みの固定宛先へ発信し、必要時は接続を維持。待受側は認証済みパケットの送信元だけを返信先として学習 | 手動で宛先・FW・経路を確認できるよう状態を返す |
-| ベータ・探索 | STUNで外側の候補を得て、認証済みの制御経路で交換。両側から到達性を確認 | 試行先と回数を制限。未承認の内部宛先、特殊アドレス、任意URLへの接続は拒否 |
-| ベータ・中継 | 直接接続が成立しなければ、許可したHTTPS中継へ外向きに接続。内側のWireGuard暗号文を転送 | 帯域と接続数を制限。直接接続の復旧を確認して切り戻す。平文へ切り替えない |
+| Initial release | The node behind NAT initiates a connection to an approved fixed endpoint and sends keepalives if needed. The listener learns a return address only from authenticated packets | Report enough status for the operator to check the destination, firewall and routes |
+| Beta discovery | Use STUN to learn candidate external addresses, exchange them over an authenticated control channel and test reachability from both ends | Limit probe destinations and attempts. Reject unapproved internal targets, special addresses and arbitrary URLs |
+| Beta relay | If direct connectivity fails, open an outbound connection to an approved HTTPS relay. Forward the encrypted WireGuard packets through it | Limit bandwidth and connection counts. Return to a direct path once verified. Never fall back to plaintext |
 
-上表のSTUN・HTTPS中継は将来の候補。第22〜23章の試作は、端末間の鍵交換にTCP、データにUDPを使い、中継自身が観測したアドレスを直接接続の候補とする。
+STUN and HTTPS relaying are candidates for future work. The prototype in Chapters 22–23 uses TCP for peer key exchange and UDP for data. The relay reports the addresses it observes as candidates for direct communication.
 
-### MTUの決定方法
+### Choosing the MTU
 
-初期版は単一TUNに明示した値を使う。外側がIPv4で経路MTUが1500なら、基本ヘッダーの合計は IPv4 20 + UDP 8 + WireGuardデータ 32 = 60 バイト。内側1440バイトは追加のカプセル化やパディングを考慮する前の上限となる。
+The initial release uses one explicitly configured MTU on a single TUN interface. For an outer IPv4 path with an MTU of 1,500 bytes, the basic overhead is 20 bytes for IPv4 + 8 for UDP + 32 for WireGuard data = 60 bytes. The inner packet can be at most 1,440 bytes before additional encapsulation or padding.
 
-複数経路のうち最小の既知上限と実装のパディングを確認する。既知上限を超える値は拒否する。経路全体のMTUが不明な場合は未検証と表示し、実データで確認する。自動化ではRFC 8899を参考にサイズ別に到達性を確認し、切替時に再測定する。TCP MSSの一括書き換えは行わない。
+Check the smallest known limit across paths and account for the implementation's padding. Reject values that exceed a known limit. If the end-to-end path MTU is unknown, mark it as unverified and test with real traffic. For automatic discovery, probe different packet sizes following RFC 8899 and repeat the measurements when switching paths. Avoid blanket TCP MSS rewriting.
 
-### DNSの責務を限定する
+### Limiting DNS responsibilities
 
-初期版はOSのリゾルバを変更しない。拡張時は明示的に指定した内部ゾーンだけを扱い、systemd-resolvedのリンク単位の設定を利用する。非対応環境では機能を無効に保つ。一般ドメイン、search、ndotsを維持し、EDNSの広告サイズ、TCビット、TCP再試行、再起動時の自己参照を試験する。
+The initial release leaves the OS resolver unchanged. The planned extension will handle only explicitly configured internal zones using per-link settings in systemd-resolved. Keep the feature disabled on unsupported systems. Preserve resolution of general domains and the existing `search` and `ndots` settings. Test EDNS advertised sizes, the TC bit, TCP retries and resolver loops after a restart.
 
-## 11　配備・日常運用・復旧
+## 11 Deployment, operations and recovery
 
-配布サーバーは単一プロセスとSQLiteから始める。Docker Composeで配布APIと永続ボリュームを用意し、更新サービスは別の管理領域で運用する。所有者の鍵をオンラインのコンテナにマウントしない。
+Start with a single distribution server process backed by SQLite. Use Docker Compose to provision the distribution API and a persistent volume. Run the renewal authority in a separate administrative domain. Never mount the owner's signing key in an online container.
 
-### 管理者と利用者の操作例
+### Example workflow for administrators and users
 
 ```text
-# 利用端末で申請し、所有者の承認を待つ
+# Apply from the client node and wait for the owner's approval
 nagiori join --invite-file /run/nagiori/invite
 nagiori status
 
-# 接続前に変更点を比較する
+# Review the changes before connecting
 nagiori up --dry-run
 nagiori up
 nagiori status --peers
 nagiori down
 ```
 
-ネットワーク名、適用世代、証明の残り時間、ピアごとの接続経路と最終ハンドシェイク、MTU、停止理由を表示する。トークン・秘密鍵・パケット本文は表示しない。外側IPと公開鍵の完全な値は管理者向けに限定する。
+Display the network name, active generation, remaining lease lifetime, each peer's path and last handshake, MTU and reason for stopping. Never display tokens, private keys or packet contents. Restrict full outer IP addresses and public keys to administrators.
 
-### 障害対応手順
+### Incident response
 
-| 事象 | 対応 | 復旧確認 |
+| Incident | Response | Recovery checks |
 |---|---|---|
-| 端末の紛失 | 該当鍵を除いて世代を上げ、更新側で旧証明の追加発行を止める。API証明書も失効 | 各接続先で新世代の適用と既存フローの消滅を確認 |
-| 配布系の障害 | APIとDBを隔離・復元。更新側が保持する最新署名文書と突き合わせる | 世代を下げず、証明期限と監査記録を確認 |
-| 更新鍵の流出 | 新しい更新公開鍵へ所有者が再署名。配布経路外でも新世代を配る | 全端末で旧委任の拒否を確認。未確認端末を隔離 |
-| 所有者鍵の流出 | 通信を停止し、新しい信頼の起点を別経路で固定。端末と権限を再審査 | 古い所有者鍵が署名した設定を拒否する |
-| 設定ミス | 既知の正常な内容を、より高い世代で再承認 | 影響を受けた通信と既存LANの回復を確認 |
+| Lost node | Remove its keys in a new generation. Stop the renewal authority from issuing further leases for the old generation. Revoke the API certificate | At each destination, confirm that the new generation is active and the previous flows are gone |
+| Distribution failure | Isolate and restore the API and database. Reconcile them with the latest signed documents held by the renewal authority | Check lease expiry and audit records without rolling back the generation |
+| Leaked renewal key | Have the owner sign a manifest with a new renewal public key. Also distribute the new generation through an independent channel | Confirm that every node rejects the previous delegation. Isolate any node whose status remains unconfirmed |
+| Leaked owner key | Stop traffic, pin a new trust anchor over an independent channel and review all nodes and permissions again | Verify that nodes reject configurations signed by the old owner key |
+| Configuration error | Reapprove the last known good contents under a higher generation number | Confirm that the affected traffic and the existing LAN work again |
 
-### 監査とバックアップ
+### Audit trail and backups
 
-登録、署名、世代、失効、競合、拒否理由、更新失敗を記録する。拒否は集計し、端末識別子とルールIDを必要な範囲で残す。保存期間は初期案で30日。所有者鍵の暗号化バックアップ、更新側の最高世代、DBを分離し、復元後に最新世代を別経路で照合する。復旧訓練にはVPN外の管理経路を用意する。
+Record enrollments, signing events, generation numbers, revocations, conflicts, reasons for denial and failed updates. Aggregate denials and retain node and rule IDs only as needed. The proposed initial retention period is 30 days. Store the encrypted backup of the owner key, the renewal authority's highest generation and the database separately. After restoring from backup, confirm the latest generation through an independent channel. Maintain a management path outside the VPN for recovery drills.
 
-## 12　実装方針と権限の縮小
+## 12 Implementation and least privilege
 
-初期版はRustのワークスペースにまとめる。プロセス間の境界を越える要求は、呼出元が正規のプロセスでも必ず検証する。端末の権限を増やす機能は個別に評価する。
+Organize the initial release as a Rust workspace. Validate every request that crosses a process boundary, including requests from legitimate processes. Review each feature that increases a node's privileges individually.
 
-### 責務の配置
+### Component responsibilities
 
-| 単位 | 主な責務 | 依存の制限 |
+| Component | Main responsibilities | Constraints |
 |---|---|---|
-| apps/cli、apps/agent | 利用者操作、申請、設定取得、状態表示 | 通信秘密鍵を読み出すAPIを持たない |
-| apps/engine | WireGuard処理、ACL、フロー管理 | TUNのFDを受け取る。ホスト管理権限なし |
-| apps/net-helper | NetlinkとTUNの限定操作 | 署名検証、固定形式のIPC、許可範囲の検証に絞る |
-| apps/control | API、登録、配布、SQLite | 所有者鍵と更新秘密鍵を持たない |
-| apps/owner、apps/renew | オフライン署名とオンライン期限更新 | 別バイナリ・別アカウント・別鍵を使用 |
-| crates/policy、crates/format | ACL評価、文書の検証、世代比較 | 純粋な判定を中心にしてネットワークI/Oから分離 |
+| `apps/cli`, `apps/agent` | User operations, enrollment requests, configuration retrieval and status display | Expose no API for reading WireGuard private keys |
+| `apps/engine` | WireGuard, ACLs and flow tracking | Receive the TUN file descriptor. Run without host administration privileges |
+| `apps/net-helper` | Limited Netlink and TUN operations | Restrict supporting logic to signature verification, fixed-format IPC and validation of permitted operations |
+| `apps/control` | API, enrollment, distribution and SQLite | Hold neither the owner's private key nor the renewal authority's private key |
+| `apps/owner`, `apps/renew` | Offline signing and online lease renewal | Use separate binaries, accounts and keys |
+| `crates/policy`, `crates/format` | ACL evaluation, document validation and generation comparison | Keep decision logic in pure functions wherever possible and separate it from network I/O |
 
-### 防御的な実装規約
+### Defensive coding practices
 
-- 自前の通常コードは `forbid(unsafe_code)` を基本とする。OS連携で例外が必要な箇所は小さく隔離し、安全性の根拠とテストを残す。依存先のunsafeも監査対象に含める。
-- 外部入力に対するpanicや無制限の割り当てを避ける。試験上限は文書1 MiB、ACL 1,024件。端末はv1で256台、v2で24台、v3で64台まで。v3の中継構成は16台まで。超過時は部分的に適用せず、エラーを記録する。
-- サービスごとに専用UID、読み取り専用領域、不要な権限の除去を設定する。seccompやLandlockの適用可否は対象カーネルで検証する。秘密鍵を扱うプロセスではコアダンプを抑止する。
-- ローカルAPIはUnixソケットに限定する。ヘルパーへ任意のパス、コマンド、経路表番号、外部指定のFDを渡す機能は設けない。
+- Use `forbid(unsafe_code)` by default in project code. Isolate any exceptions needed for OS integration in small modules and document the safety rationale and tests. Audit unsafe code in dependencies as well.
+- Avoid panics and unbounded allocation when processing external input. Test limits are 1 MiB per document and 1,024 ACL rules. Node limits are 256 for v1, 24 for v2, 64 for v3 and 16 for a v3 network with a relay. Reject the entire update and log an error if it exceeds a limit.
+- Assign each service a dedicated UID, restrict write access and drop unnecessary privileges. Check whether the target kernel supports seccomp and Landlock. Disable core dumps for processes that handle private keys.
+- Restrict the local API to Unix sockets. The helper must never accept arbitrary paths, commands, routing table numbers or file descriptors supplied by external callers.
 
-### 配布物の信頼性
+### Release integrity
 
-検証版の配布物はOSとCPUに合わせて選ぶ。たとえばLinuxのx86_64版は `nagiori-0.4.0-linux-x86_64.tar.gz` で、展開前にSHA-256を `nagiori-0.4.0-SHA256SUMS.txt` と照合する。
+Choose a prototype package that matches the operating system and CPU architecture. For example, on x86_64 Linux, verify the SHA-256 digest of `nagiori-0.4.0-linux-x86_64.tar.gz` against `nagiori-0.4.0-SHA256SUMS.txt` before extraction.
 
-依存バージョンを固定し、cargo-audit、cargo-deny、Clippy、テストをCIで実行する。リリースにはSBOM、チェックサム、署名を添付する。更新用の署名鍵はネットワークの所有者鍵から分離し、署名と最低許容バージョンを確認してから適用する。
+Pin dependency versions and run cargo-audit, cargo-deny, Clippy and the test suite in CI. Include a software bill of materials (SBOM), checksums and signatures with each release. Keep the update signing key separate from the network owner's key. Verify the signature and minimum allowed version before applying an update.
 
-## 13　受入試験と合否判定
+## 13 Acceptance tests and pass criteria
 
-隔離したLinuxのネットワーク名前空間に第08章の3端末を作る。端末外の試験用LAN、既存の経路とFW、配布・更新サービスを用意する。通信内容の確認には合成した試験データだけを使う。
+Create the three nodes from Chapter 08 in isolated Linux network namespaces. Set up a separate test LAN, existing routes and firewall rules, the distribution server and the renewal authority. Use only synthetic test data when inspecting traffic contents.
 
-### 初期版の必須試験
+### Required tests for the initial release
 
-| ID | 試験操作 | 合格条件 |
+| ID | Procedure | Pass criteria |
 |---|---|---|
-| T01 | DNS設定、FW、経路、ルールを取得し、接続・停止を2回繰り返す | 接続中は申告した差分だけ。停止後は自分の追加分がゼロ。DNSとFWの設定は同一 |
-| T02 | LANで100.100.0.0/20を使用し、別の範囲でVPNを起動。次に既存経路と重ねる | LANのSSHが継続。重複時は変更前に拒否し、競合先を表示 |
-| T03 | 第08章の4通信を両端で照合し、ACLを空にして再適用 | 表と同じ結果。戻り通信のみ成立。空の規則では新規も既存も通らない |
-| T04 | 試験用ピアから別端末の送信元、LAN宛、断片を入力 | 対象の内側パケットがTUNへ一件も渡らない |
-| T05 | 無署名、異なるネットワーク、旧世代、同世代の別内容、失効した文書を渡す | いずれも採用せず、既存証明の期限も延びない |
-| T06 | 端末を除外し、接続先の配布有無と除外端末への403応答を試す | 適用時または期限到来時に既存通信も停止。403を受けた端末は即時停止 |
-| T07 | 各適用段階で異常終了させ、再起動・時刻変更・サスペンド復帰を試す | 受理済み世代の巻き戻し、期限延長、他者の経路削除が起きない |
-| T08 | 異なるMTU、上限超過設定、TCPの大容量転送とUDPの境界長を試す | 超過値を拒否。対応サイズ内で転送でき、制約を診断できる |
-| T09 | 招待を再使用。配布側だけで端末を追加し、CLI権限の異なるUIDでも操作 | 二重登録、未署名端末との通信、権限外のローカル操作を拒否 |
-| T10 | フロー表、入力サイズ、同時申請の各上限を超える | プロセスが異常終了せず、未検証の通信を許可しない |
+| T01 | Capture DNS settings, firewall configuration, routes and routing rules. Connect and disconnect twice | Only declared changes appear during a connection. All additions are gone after shutdown. DNS and firewall settings remain identical |
+| T02 | Use 100.100.0.0/20 on the LAN. Start the VPN with a different range, then try a range that overlaps an existing route | LAN SSH sessions continue. The node reports the conflicting destination and rejects the overlap before making any changes |
+| T03 | Check the four flows from Chapter 08 at both endpoints. Then apply an empty ACL | Results match the table. Only replies can pass in the reverse direction. With an empty rule list, both new and existing traffic stop |
+| T04 | From a test peer, send packets claiming another node's source IP, packets addressed to the LAN and fragmented packets | None of these inner packets reach the TUN interface |
+| T05 | Supply unsigned documents, documents from another network, older generations, different contents for the same generation and expired documents | The node rejects all of them without extending the current lease |
+| T06 | Remove a node. Test destinations that receive the update and those that miss it. Return HTTP 403 to the removed node | Existing traffic stops on application of the new generation or at expiry. A node receiving 403 stops immediately |
+| T07 | Force a crash at each stage of configuration application. Test restarts, clock changes and resume from suspend | No accepted generation rolls back, no expiry is extended and no routes belonging to others are deleted |
+| T08 | Test different MTUs, values above the limit, large TCP transfers and UDP datagrams at size boundaries | The node rejects excessive values, transfers data within supported sizes and reports the relevant limits for diagnosis |
+| T09 | Reuse an invitation, add a node only on the distribution server and try local operations from UIDs with different CLI permissions | The system rejects duplicate enrollment, traffic with nodes missing from the signed manifest and unauthorized local operations |
+| T10 | Exceed the limits on flow table entries, input size and simultaneous enrollment requests | Processes keep running and reject unverified traffic |
 
-### 公開ベータへ進む条件
+### Criteria for a public beta
 
-上記に加え、異なるNAT、UDP遮断、回線切替、中継停止を再現する。切替中もACLが維持され、中継ではアプリの平文を取得できないことを確認する。試験結果にはビルド識別子、構成、再現手順、観測値を残す。
+In addition to these tests, simulate different NAT behaviors, blocked UDP, switching between networks and a relay outage. Confirm that ACLs remain in effect during path changes and that the relay cannot read application plaintext. Record the build identifier, configuration, reproduction steps and observed values for each test.
 
-## 14　性能評価と高速化の順序
+## 14 Performance evaluation and optimization priorities
 
-最初に暗号処理、パケット入出力、ACL判定のどこで時間を使っているかを測る。同じ条件で比較できる基準を用意し、セキュリティの条件を固定したまま最適化する。
+First measure how much time the system spends on cryptography, packet I/O, and ACL evaluation. Establish a reproducible baseline and keep the security requirements fixed throughout optimization.
 
-### 測定する条件
+### Benchmark conditions
 
-| 項目 | 試験方法 |
+| Item | Method |
 |---|---|
-| 比較対象 | 通常のIP通信、LinuxカーネルWireGuard、採用候補のユーザー空間WireGuard単体、本製品の4条件 |
-| 通信 | TCP単一・複数ストリーム、UDPの小・中・上限付近のデータ、双方向通信。直接と中継は別集計 |
-| 環境 | CPU、コア数、NIC、OS、暗号命令、MTU、オフロード、ACL数、物理経路、損失率を記録 |
-| 計測 | 10秒の予備運転後に60秒間を5回。中央値とばらつき、RTTのp50・p95・p99、損失率、CPU時間、メモリを保存 |
-| 判断 | 同一機材・同一内側サイズで差を確認。最適化の前後に第13章の回帰試験を実施 |
+| Systems to compare | Compare ordinary IP traffic, WireGuard in the Linux kernel, the candidate userspace WireGuard implementation on its own, and Nagiori. |
+| Traffic | Test single-stream and multistream TCP, small, medium, and near-maximum UDP payloads, and bidirectional traffic. Report direct and relayed results separately. |
+| Environment | Record the CPU, core count, NIC, OS, cryptographic instruction support, MTU, offload settings, ACL count, physical path, and packet loss rate. |
+| Measurements | After a 10-second warm-up, run five 60-second trials. Record the median and variability, RTT at p50, p95, and p99, packet loss rate, CPU time, and memory usage. |
+| Evaluation | Compare results on identical hardware with the same inner packet size. Run the regression tests in Chapter 13 before and after each optimization. |
 
-### 当初の性能目標をどう評価するか
+### Evaluating the initial performance targets
 
-1 / 2.5 / 10 GbEでそれぞれ 0.95 / 2.3 / 9 Gbps を検討値とする。専用LANの直接接続で、通常経路に対する追加RTTの中央値100µs以下、アイドル時の1コア換算CPU使用率1%未満を目安にする。中継通信には適用しない。
+The provisional throughput targets are 0.95 Gbps on 1 GbE, 2.3 Gbps on 2.5 GbE, and 9 Gbps on 10 GbE. For a direct connection on a dedicated LAN, aim for a median increase in RTT of at most 100 µs over the ordinary IP path and idle CPU usage below 1% of one core. These targets exclude relayed traffic.
 
-これらは機材選定前の仮説である。特に1 GbEのTCP実効速度はフレームとトンネルのオーバーヘッドで0.95 Gbpsに届かない場合がある。実測した通常経路とカーネルWireGuardに対する比率、理論上限を併記し、正式な合格値は計測後に定める。
+These estimates predate hardware selection. On 1 GbE in particular, frame and tunnel overhead may put 0.95 Gbps out of reach for TCP goodput. Report the theoretical limit and express throughput as a fraction of the measured throughput for both ordinary IP and kernel WireGuard. Set formal acceptance thresholds once measurements are available.
 
-### 実装を複雑にする前に
+### Before adding implementation complexity
 
-1. バッファ再利用、不要コピーの削減、送受信のバッチ化を小さな変更ごとに測る。
-2. UDP GSO/GROや複数キューを試す。結合された入力にも各パケットの検証が適用されることを確認する。
-3. io_uringやAF_XDPは必要権限、対応NIC、保守負担を含めて判断する。明確な効果が出ない変更は取り込まない。
+1. Try buffer reuse, elimination of unnecessary copies, and batching of sends and receives. Measure each small change separately.
+2. Try UDP GSO/GRO and multiple queues. Check that validation still covers every packet when the stack coalesces incoming packets.
+3. Weigh the privileges, NIC support, and maintenance burden of io_uring and AF_XDP. Adopt changes only when they show a clear benefit.
 
-> **暗号方式の扱い**\
-> 検証版はWireGuardの通信形式を維持する。第17章の手動配布と第20章の自動交換は実験段階。初期化・再鍵共有・署名検証のコストと通常の転送性能を分けて測定する。
+> **Cryptography**\
+> The prototype preserves the WireGuard wire format. Manual distribution in Chapter 17 and automatic exchange in Chapter 20 are experimental. Measure the costs of initialization, rekeying, and signature verification separately from steady-state forwarding performance.
 
-## 15　開発計画と設計レビュー
+## 15 Development plan and design review
 
-検証版 v0.4.0 は段階A・BとCの一部を試作する。自動鍵交換、端末での承認、中継、管理画面、OS別の接続機能について、実装の有無と受入試験の完了を分けて管理する。
+Prototype v0.4.0 covers phases A and B and part of phase C. Track implementation and acceptance testing separately for automatic key exchange, local approval on nodes, relaying, the management console, and platform-specific connectivity.
 
-### 段階ごとの完了条件
+### Completion criteria by phase
 
-| 段階 | 成果物 | 次へ進む条件 |
+| Phase | Deliverables | Criteria for advancing |
 |---|---|---|
-| A　技術検証 | Linux 2台、既存WireGuardとの相互接続、TUN、非特権エンジン | 鍵と送信元の対応、受信ACL、FDの受け渡し、経路復元を実証 |
-| B　初期版 | 3台の構成、署名CLI、期限更新、配布API、Minimalモード | T01–T10に合格。侵害と復旧の演習結果を記録 |
-| C　公開ベータ | NAT越え、暗号化中継、切替、診断、配備手順 | 制限環境で接続試験。基準性能を記録し、重大な指摘を解消 |
-| D　安定版 | ファジング、更新と復元試験、外部監査、脆弱性報告窓口 | 公開を妨げる指摘を修正し、再検証結果と既知の制約を公開 |
+| A · Proof of concept | Two Linux nodes, interoperability with existing WireGuard implementations, TUN, and an unprivileged engine | Demonstrate key-to-source binding, inbound ACL enforcement, file descriptor passing, and route restoration. |
+| B · Initial release | Three-node configuration, signing CLI, lease renewal, distribution API, and Minimal mode | Pass T01–T10. Record the results of compromise and recovery exercises. |
+| C · Public beta | NAT traversal, encrypted relaying, path switching, diagnostics, and deployment instructions | Test connectivity in restricted environments. Record baseline performance and resolve serious findings. |
+| D · Stable release | Fuzzing, update and recovery tests, an external audit, and a channel for vulnerability reports | Resolve release blockers and publish retest results and known limitations. |
 
-### 安定版に向けた確認事項
+### Questions to resolve before a stable release
 
-- **通信ライブラリ**　実際のAPIで認証済みピアを識別できるかを確認し、依存先の保守状況、監査履歴、OSSライセンスを比較する。
-- **更新の運用**　最長24時間の失効遅延と30日ごとの所有者承認が対象環境に合うか検討する。配布と更新を同じマシンに置く簡易構成では、侵害の分離が弱くなる。
-- **対象環境**　対応するLinuxとカーネルの下限、時刻同期の信頼条件、復元後の再登録手順を決める。IPv6や他OSへの対応、管理画面の権限は別途レビューする。
+- **Networking library** — Check whether the actual API can identify an authenticated peer. Compare the maintenance status, audit history, and open source licenses of candidate dependencies.
+- **Renewal procedures** — Assess whether the target environment can tolerate a revocation delay of up to 24 hours and owner approval every 30 days. Running distribution and renewal on one machine simplifies deployment but weakens isolation if either service is compromised.
+- **Target environment** — Set minimum supported Linux distribution and kernel versions, define trust requirements for time synchronization, and document how to re-enroll after a restore. Review IPv6, other operating systems, and management console privileges separately.
 
-### 参照資料
+### References
 
-- [WireGuard Protocol & Cryptography](https://www.wireguard.com/protocol/) ／ [Cryptokey Routing](https://www.wireguard.com/#cryptokey-routing) — ハンドシェイクとピア識別
-- [Linux TUN/TAP](https://docs.kernel.org/networking/tuntap.html) ／ [Linux IPv4 sysctl](https://docs.kernel.org/networking/ip-sysctl.html) — インターフェースとホストの動作
-- [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) ／ [RFC 9052](https://www.rfc-editor.org/rfc/rfc9052) ／ [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) — CBOR、COSE、TLS 1.3
-- [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489) ／ [RFC 8899](https://www.rfc-editor.org/rfc/rfc8899) ／ [RFC 6891](https://www.rfc-editor.org/rfc/rfc6891) ／ [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) — STUN、経路MTU、EDNS、DNS over TCP
+- [WireGuard Protocol & Cryptography](https://www.wireguard.com/protocol/) and [Cryptokey Routing](https://www.wireguard.com/#cryptokey-routing) — Handshakes and peer identification
+- [Linux TUN/TAP](https://docs.kernel.org/networking/tuntap.html) and [Linux IPv4 sysctl](https://docs.kernel.org/networking/ip-sysctl.html) — Interface and host behavior
+- [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949), [RFC 9052](https://www.rfc-editor.org/rfc/rfc9052), and [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) — CBOR, COSE, and TLS 1.3
+- [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489), [RFC 8899](https://www.rfc-editor.org/rfc/rfc8899), [RFC 6891](https://www.rfc-editor.org/rfc/rfc6891), and [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) — STUN, path MTU, EDNS, and DNS over TCP
 
-## 16　段階的な量子耐性暗号の導入
+## 16 Phased adoption of post-quantum cryptography
 
-対策の対象は、現在記録された通信が将来解読されるリスクと、将来の署名偽造によって端末やACLが無断で変更されるリスク。通信と設定承認の両方に対策を入れる。
+Two risks motivate these changes. An attacker could record traffic today and decrypt it in the future. Future signature forgery could also let an attacker change node membership or ACLs without authorization. The design addresses both network traffic and configuration approval.
 
-### v1・v2の登録条件（v3は第19章）
+### Enrollment requirements for v1 and v2 (see Chapter 19 for v3)
 
-| 項目 | v1　disabled | v2　required |
+| Item | v1 disabled | v2 required |
 |---|---|---|
-| 選択方法 | 互換用。従来のCLIと既存状態の既定値 | 所有者・更新者・全端末が初期化時に明示 |
-| 構成と期限証明 | それぞれEd25519で署名 | それぞれEd25519とML-DSA-65で署名。合計4署名をすべて検証 |
-| 通信 | X25519を使うWireGuard | 同じWireGuardにML-KEM-768で共有したペア別の事前共有鍵（PSK）を追加 |
-| 信頼の起点 | ネットワークIDと所有者のEd25519公開鍵 | 左記に所有者のML-DSA公開鍵を追加。更新者の2公開鍵は所有者が承認 |
-| 構成規模 | 1〜256台 | 2〜24台。全組合せの暗号文を配るため文書上限も適用 |
+| Selection | Compatibility mode. The default for the original CLI and existing state. | The owner, renewal authority, and every node explicitly select this mode at initialization. |
+| Manifest and lease | Each carries an Ed25519 signature. | Each carries both an Ed25519 and an ML-DSA-65 signature. Verify all four signatures. |
+| Traffic | WireGuard with X25519 | WireGuard with X25519 plus a pairwise pre-shared key (PSK) established with ML-KEM-768 |
+| Trust anchor | Network ID and the owner's Ed25519 public key | The same values plus the owner's ML-DSA public key. The owner approves both public keys of the renewal authority. |
+| Network size | 1–256 nodes | 2–24 nodes. The document size limit also applies because the manifest carries ciphertexts for every pair. |
 
-v2の所有者・更新者はそれぞれ独立した署名鍵を2つ生成する。端末ではWireGuardの鍵と、鍵カプセル化のためのML-KEM鍵を別々に生成する。公開鍵を別経路で照合し、配布ファイルだけで信頼の起点を切り替えない。
+In v2, the owner and the renewal authority each generate two independent signing keys. Each node generates separate WireGuard and ML-KEM key pairs, the latter for key encapsulation. Verify public keys through an independent channel. Never change the trust anchor solely on the strength of a distributed file.
 
-### 署名方式の切替を許さない
+### Preventing signature scheme changes
 
-署名する内容は文書の種類、方式を識別する文字列、版、ネットワークID、世代、有効期間を含む。設定本体は委任鍵と構成も含め、期限証明はその設定のハッシュを含める。両アルゴリズムは同じ内容に署名する。
+The signed data includes the document type, a string identifying the scheme, the version, network ID, generation, and validity period. The manifest also covers the delegated keys and network configuration. The lease includes the manifest hash. Both algorithms sign the same data.
 
-受信側はローカルの登録状態から検証方式を決める。版の混在、署名の片方の欠落、鍵の取り違え、未知の方式は拒否する。交渉による自動切替は設けない。旧版と併用する場合は別のネットワークとして扱う。
+The recipient selects the verification scheme from its local enrollment state. It rejects mixed versions, a missing signature, mismatched keys, and unknown schemes. There is no negotiation to switch schemes automatically. Run legacy versions on a separate network if they must coexist.
 
-> **選択の例**\
-> 検証用CLIでは `nagiori demo --pq required --dir lab` が新しい3台構成を生成する。省略時はv1。既存のv1データをそのままv2として受理する操作は用意しない。
+> **Selecting a mode**\
+> In the prototype CLI, `nagiori demo --pq required --dir lab` creates a new three-node configuration. Omitting the mode selects v1. There is no operation that accepts existing v1 data unchanged as v2.
 
-## 17　端末ペアごとの鍵共有
+## 17 Pairwise key establishment
 
-v2では通信を始める前にML-KEMの暗号文を署名付き設定に載せる。公開鍵があれば第三者も暗号文を作れるため、所有者による送信元の確認が不可欠になる。
+In v2, the signed manifest carries ML-KEM ciphertexts before traffic begins. Anyone with the public key can generate a ciphertext, so the owner must verify its source.
 
-### 3台の例と配布手順
+### Distribution example with three nodes
 
-| 順序 | 実行する処理 | 確認すること |
+| Step | Procedure | Checks |
 |---|---|---|
-| 1　準備 | 端末IDをASCII順に並べ、小さい側がペアの送信者になる | admin→laptop、admin→server、laptop→server の3組。通信自体は双方向 |
-| 2　生成 | 送信者は相手のML-KEM公開鍵を使い、ペアごとに新しい乱数で鍵をカプセル化 | 暗号文は1,088バイト。共有秘密は32バイト。秘密は出力文書に含めない |
-| 3　照合 | 送信者ごとの暗号文一式をオファーと呼ぶ。所有者は生成端末に表示される指紋を別経路で照合して固定 | 全送信者の指紋、ペアの網羅性、鍵の世代番号が一致しなければ署名しない |
-| 4　受理 | 全署名を検証し、送信側は保管した鍵素材を読み、受信側は秘密鍵でカプセルを開く | 鍵確認用のHMACを検証。秘密ファイルの欠落や不一致なら転送を開始しない |
-| 5　通信 | 各ピアのWireGuardに32バイトのPSKを設定 | 全ピア分の鍵が必要。欠落、余分な鍵、重複、全ゼロを拒否 |
+| 1 · Prepare | Sort node IDs in ASCII order. The earlier ID in each pair is the sender. | The three pairs are admin → laptop, admin → server, and laptop → server. Network traffic itself is bidirectional. |
+| 2 · Generate | The sender encapsulates a key with the peer's ML-KEM public key, using fresh randomness for each pair. | The ciphertext is 1,088 bytes and the shared secret is 32 bytes. Keep the secret out of the output document. |
+| 3 · Verify | An offer is the complete set of ciphertexts from one sender. The owner verifies the fingerprint displayed on the originating node through an independent channel and pins it. | Sign only when all sender fingerprints match, every pair is covered, and the key epochs agree. |
+| 4 · Accept | Verify all signatures. The sender reads its stored key material and the recipient decapsulates with its private key. | Verify the key confirmation HMAC. A missing or mismatched secret file prevents forwarding from starting. |
+| 5 · Connect | Configure WireGuard with a 32-byte PSK for each peer. | Require a key for every peer. Reject missing, extra, duplicate, or all-zero keys. |
 
-### 鍵の用途を分ける
+### Separating key purposes
 
-方式、ネットワークID、所有者の両公開鍵、鍵世代、両端のID・仮想IP・両公開鍵、暗号文を決められた順で符号化する。そのSHA-256をHKDFのソルトとし、ML-KEM共有秘密から中間鍵を抽出する。
+Encode the scheme, network ID, both owner public keys, key epoch, each node's ID, virtual IP and two public keys, and the ciphertext in the prescribed order. Use the SHA-256 digest of this encoding as the HKDF salt to extract an intermediate key from the ML-KEM shared secret.
 
-HKDF-SHA-256の展開ラベルを分け、WireGuard用PSKとHMAC-SHA-256用の確認鍵を生成する。確認対象は上記ハッシュ。送信側が保存する中間鍵はPSKと同等に保護する。確認値の照合だけでは送信者の本人確認はできない。
+Use separate HKDF-SHA-256 expansion labels to derive the WireGuard PSK and the HMAC-SHA-256 confirmation key. Compute the confirmation HMAC over the digest above. The sender must protect the stored intermediate key as carefully as the PSK. Checking the confirmation value alone cannot authenticate the sender.
 
-> **実装と標準の境界**\
-> ML-KEM-768は [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203)、ML-DSA-65は [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)、HKDFは [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) に基づく。オファー配布手順は本検証版独自で、第三者監査やFIPS認証を受けていない。
+> **Standards and implementation**\
+> ML-KEM-768 follows [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203), ML-DSA-65 follows [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204), and HKDF follows [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869). The offer distribution procedure is specific to this prototype and has undergone neither an independent audit nor FIPS certification.
 
-## 18　鍵の更新・移行・受入条件
+## 18 Key rotation, migration, and acceptance criteria
 
-v2では構成の世代番号とペア鍵の世代番号（epoch）を分ける。ACLだけを変更するときに毎回すべての端末が新しい鍵を作る負担を避ける。
+In v2, the configuration generation and the pairwise key epoch advance independently. This lets the owner make ACL-only changes without requiring every node to generate new keys each time.
 
-### 更新の判断
+### Choosing an update procedure
 
-| 操作 | 必要な変更 | 合格条件 |
+| Operation | Required changes | Acceptance criteria |
 |---|---|---|
-| 期限更新 | 同じ設定に新しい二重署名の期限証明を付ける | 接続済みのフローを維持し、期限切れなら停止 |
-| ACL変更 | 設定世代を上げる。オファー一式はそのまま使用 | 新しい規則で評価。旧接続の許可が残らない |
-| ペア鍵更新 | epochを上げて全組を再生成。全送信者の指紋を再確認し、設定世代も上げる | 同じepochでの差し替えと過去への巻き戻しを拒否。新しい鍵で再接続 |
-| 端末削除 | 残る端末で次のepochを準備する。緊急時は先に両方向の拒否規則を配布する | 旧端末のアクセスを拒否。必要に応じてTUNを再作成 |
-| v1から移行 | 新しい信頼の起点、別の状態ディレクトリと重複しないアドレスで全員を再登録 | v2端末がv1文書や署名欠落文書を拒否。移行後は旧構成も停止 |
+| Renew a lease | Attach a new lease with both signatures to the same manifest. | Preserve established flows and stop forwarding if the lease expires. |
+| Change the ACL | Increment the configuration generation. Reuse the complete set of offers. | Evaluate traffic under the new rules. Existing connections retain no obsolete permissions. |
+| Rotate pairwise keys | Increment the epoch and regenerate every pair. Recheck every sender's fingerprint and increment the configuration generation. | Reject replacement within the same epoch and rollback to earlier epochs. Reconnect with the new keys. |
+| Remove a node | Prepare the next epoch with the remaining nodes. In an emergency, distribute deny rules for both directions first. | Deny access to the removed node. Recreate the TUN interface if necessary. |
+| Migrate from v1 | Re-enroll everyone with a new trust anchor, separate state directories, and non-overlapping addresses. | v2 nodes reject v1 documents and documents with missing signatures. Shut down the old configuration after migration. |
 
-### 保証できる範囲
+### Limits of the guarantees
 
-- **前方秘匿性**　受信側の長期ML-KEM秘密鍵と過去の暗号文、または送信側に残る当時の中間鍵から、追加のPSKが復元され得る。量子攻撃に対する前方秘匿性は保証しない。
-- **失効の遅れ**　期限証明は最長24時間。更新を遮断された端末には古い権限が残り得る。設定変更の通知経路と緊急停止手段を別に確保する。
-- **適用範囲**　WireGuardの従来のハンドシェイクは維持する。端末上の秘密流出、通信メタデータ、将来の管理APIやソフトウェア更新経路には別途対策が必要。
+- **Forward secrecy** — An attacker may recover the additional PSK from the recipient's long-term ML-KEM private key and a recorded ciphertext, or from the sender's intermediate key if it still exists for that epoch. There is no guarantee of forward secrecy against quantum attacks.
+- **Revocation delay** — A lease can last up to 24 hours. A node cut off from updates may retain its previous permissions. Maintain independent ways to notify nodes of configuration changes and stop traffic in an emergency.
+- **Scope** — WireGuard keeps its existing handshake. Secret exposure on nodes, traffic metadata, and future management APIs and software update channels require separate safeguards.
 
-### 次の検証
+### Further testing
 
-v1・v2の双方で第13章を実施する。運用化の前に、鍵の安全な保管と廃棄、供給元の実装監査、端末追加・離脱時の停止時間、異なる実装間での試験を進める。自動更新を試すv3は次章で扱う。
+Run the tests in Chapter 13 for both v1 and v2. Before deploying in production, verify secure key storage and disposal, audit upstream implementations, measure downtime as nodes join or leave, and test interoperability across implementations. The next chapter covers v3, which experiments with automatic rekeying.
 
-## 19　v3の新規登録と信頼の起点
+## 19 Enrolling a new v3 network and establishing trust
 
-初期化時に `--pq auto` を選ぶと、端末同士が通信鍵を自動で交換する。v3はこのモードの文書形式を指す。所有者による端末の承認、設定の署名、期限証明の発行と配布は引き続き必要になる。
+Selecting `--pq auto` at initialization enables nodes to exchange traffic keys automatically. v3 denotes the document format for this mode. The owner still needs to approve nodes and sign the manifest. Leases still need to be issued and distributed.
 
-### 参加者と署名の役割
+### Participants and signing responsibilities
 
-| 役割 | 初期登録時の確認 | 接続前の検証 |
+| Role | Initial enrollment | Checks before connecting |
 |---|---|---|
-| 所有者 | オフラインでEd25519とML-DSA-87の鍵を生成。ネットワークIDと両公開鍵を別経路で照合する | 設定本体に端末一覧、ACL、更新者の両公開鍵、鍵の更新間隔を含め、両方式で署名する |
-| 更新者 | 配布系から隔離した環境で独自の署名鍵を2つ生成し、所有者に公開鍵を登録する | 所有者の両署名を確認し、承認された設定に対応する期限証明に両方式で署名する |
-| 端末 | 所有者の両公開鍵を固定。自端末の通信鍵と本人確認用の鍵を生成し、公開鍵を管理者に渡す | 設定本体と期限証明の計4署名、世代、期限、自分の登録を検証する。署名が1つでも欠ければ拒否する |
+| Owner | Generate Ed25519 and ML-DSA-87 keys offline. Verify the network ID and both public keys through an independent channel. | Include the node list, ACL, both public keys of the renewal authority, and the rekey interval in the manifest. Sign it with both algorithms. |
+| Renewal authority | Generate two signing keys of its own in an environment isolated from the distribution service. Register the public keys with the owner. | Verify both owner signatures and sign the lease for the approved manifest with both algorithms. |
+| Node | Pin both owner public keys. Generate the node's traffic and authentication keys and give the public keys to the administrator. | Verify all four signatures across the manifest and lease, the generation, the validity periods, and the node's own enrollment. Reject the snapshot if even one signature is missing. |
 
-### 署名する端末一覧
+### Signed node list
 
-- **対象規模**　固定接続で2〜64台、中継を使う構成では2〜16台。署名文書の上限は1 MiB。端末数の範囲内でも文書が上限を超える場合は受け入れない。
-- **公開鍵**　各端末の `public_key` はWireGuard用。`auth_key` はEd25519公開鍵32バイトとML-DSA-87公開鍵2,592バイトをこの順で連結し、16進数で表す。所有者は端末IDと両フィールドの対応を別経路で確認する。
-- **接続先**　全端末にIPv4アドレスとポートを登録する。第22章の中継構成では論理上の宛先として使う。v2のオファー生成・指紋登録は不要。ペアごとの共有秘密を設定文書や端末の状態ファイルに保存しない。
+- **Size limits** — A network supports 2–64 nodes with fixed endpoints or 2–16 nodes with a relay. Signed documents have a 1 MiB limit. Reject oversized documents even if the node count is within range.
+- **Public keys** — Each node's `public_key` is its WireGuard public key. The `auth_key` field is the hex encoding of a 32-byte Ed25519 public key followed by a 2,592-byte ML-DSA-87 public key. The owner verifies the binding between the node ID and both fields through an independent channel.
+- **Endpoints** — Register an IPv4 address and port for every node. With the relay configuration in Chapter 22, these serve as logical destinations. v3 requires no v2 offer generation or fingerprint pinning. Neither the manifest nor the node's state file stores pairwise shared secrets.
 
-> **移行は再登録で行う**\
-> v1・v2の状態はそのまま残し、別の状態ディレクトリで所有者、更新者、全端末をv3として初期化する。旧方式の自動昇格や接続失敗時の方式変更は行わない。併用中はネットワークIDと仮想IPを分け、移行完了後に旧構成を停止する。
+> **Migration requires re-enrollment**\
+> Leave the existing v1 or v2 state intact and initialize the owner, renewal authority, and all nodes for v3 in separate state directories. Nagiori never upgrades a legacy mode automatically or switches modes after a failed connection. Use distinct network IDs and virtual IPs while the networks coexist. Shut down the old configuration once migration is complete.
 
-## 20　端末間の自動鍵交換
+## 20 Automatic key exchange between nodes
 
-端末IDをASCII順に比較し、先に並ぶ側がTLSクライアントになる。固定接続では相手のTCPとUDPに同じポート番号を使い、中継構成では双方が中継に発信する。アプリの通信権限と鍵交換の通信は独立している。
+Compare the two node IDs in ASCII order. The node whose ID comes first acts as the TLS client. With fixed endpoints, peers use the same port number for TCP and UDP at the remote endpoint. With a relay, both nodes initiate outbound connections to it. Key exchange traffic is independent of application access permissions.
 
-### 交換ごとに相手と設定を確認する
+### Verifying the peer and configuration on each exchange
 
-| 順序 | 確認すること | 得られる結果 |
+| Step | Checks | Result |
 |---|---|---|
-| 1　鍵合意 | OpenSSL 3.5でTLS 1.3を使用。鍵交換グループを `SecP384r1MLKEM1024` に限定する | P-384とML-KEM-1024を組み合わせる。TLSセッションの再開は使わず、毎回新しい一時鍵で交換する |
-| 2　相互認証 | 両端がEd25519の自己署名証明書を提示する。相手の公開鍵が署名済みの端末一覧と一致するかを検証する | TLSの相手を登録済みの端末IDと対応付ける |
-| 3　追加の署名 | 両端が認証専用のTLSエクスポーター出力を使い、設定本体のハッシュ、両端のID、送受の向きに結び付けた証明をML-DSA-87で署名・検証する | 別の設定世代、相手、接続、方向で取得した証明を流用できないようにする |
-| 4　PSKの導出 | 認証用とは別のTLSエクスポーター出力から、WireGuard用の事前共有鍵（PSK）を32バイト導出する | 検証に成功した相手のみに適用する。PSKはメモリ内だけに保持する |
+| 1 · Key agreement | Use TLS 1.3 with OpenSSL 3.5. Restrict the key exchange group to `SecP384r1MLKEM1024`. | Combine P-384 and ML-KEM-1024. Disable TLS session resumption so each exchange uses fresh ephemeral keys. |
+| 2 · Mutual authentication | Both nodes present self-signed Ed25519 certificates. Each verifies that the peer's public key matches the signed node list. | Bind the TLS peer to an enrolled node ID. |
+| 3 · Additional signatures | Both nodes use TLS exporter output dedicated to authentication. They sign and verify ML-DSA-87 proofs bound to the manifest hash, both node IDs, and the direction of transmission. | Prevent reuse of a proof from a different configuration generation, peer, connection, or direction. |
+| 4 · PSK derivation | Derive a 32-byte WireGuard pre-shared key (PSK) from a separate TLS exporter output. | Apply the PSK only to the verified peer and keep it in memory only. |
 
-### 鍵の有効期間と障害時の動作
+### Key lifetime and failure handling
 
-署名時に `--rekey-seconds` で更新間隔を指定する。既定は120秒、指定範囲は5〜3,600秒。更新に失敗したら再試行し、最後に成功した交換の開始から3間隔で該当ピアの通信を停止する。既定値では360秒が上限となる。初回の成功まではアプリ通信を許可しない。
+Set the rekey interval at signing time with `--rekey-seconds`. The default is 120 seconds and the allowed range is 5–3,600 seconds. If rekeying fails, retry the exchange. Stop traffic to and from that peer three intervals after the start of the last successful exchange. With the default interval, the limit is 360 seconds. Block application traffic until the first successful exchange.
 
-期限内の再交換では許可済みフローを維持する。設定の世代が変われば全ピアの鍵とフローをリセットする。期限証明の失効時は、ペア鍵の残り時間にかかわらず通信を停止する。
+Rekeying within the validity window preserves authorized flows. A change in configuration generation resets keys and flows for all peers. Lease expiry stops traffic regardless of the time remaining on pairwise keys.
 
-> **保証の限界**\
-> 将来、長期鍵が漏れた場合に過去の通信へ及ぶ影響を抑えることが目的。[TLSエクスポーター](https://www.rfc-editor.org/rfc/rfc8446#section-7.5) と追加署名、WireGuardを組み合わせる手順は独自の実験仕様で、第三者監査を受けていない。量子攻撃に対する前方秘匿性は保証しない。
+> **Limits of the guarantees**\
+> The aim is to limit the impact on past traffic if long-term keys leak in the future. The procedure combining [TLS exporters](https://www.rfc-editor.org/rfc/rfc8446#section-7.5), additional signatures, and WireGuard is an experimental design specific to Nagiori. It has yet to undergo an independent audit. There is no guarantee of forward secrecy against quantum attacks.
 
-## 21　通信権限の差分と端末での承認
+## 21 Access changes and local approval on each node
 
-v3ではネットワーク所有者の署名と、端末の管理者が許容する通信範囲を別々に確認する。初回に受理した送受信の許可を端末ごとの上限とし、その後は直近に適用した許可範囲を基準にする。
+In v3, each node verifies the network owner's signature and separately checks that the requested access falls within the limits set by its local administrator. The inbound and outbound permissions the node first accepts establish its initial access ceiling. Subsequent checks use the most recently applied permissions as the baseline.
 
-### 規則の変更を通信の変化として読む
+### Reading rule changes in terms of effective access
 
-所有者は署名前に、端末側では受理前に変更内容を確認する。上から順にACLを評価し、先に一致する規則やグループ変更を反映した結果を比べる。端末ID、通信方向、プロトコル、ポート範囲ごとに、許可が増減する箇所を調べる。`nagiori review` と `nagiori up --dry-run` は状態を変更しない。
+The owner reviews changes before signing, and each node reviews them before acceptance. Evaluate the ACL from top to bottom and compare the results, accounting for the first matching rule and changes in group membership. Identify gains and losses of access by node ID, direction, protocol, and port range. Both `nagiori review` and `nagiori up --dry-run` leave state unchanged.
 
 ```text
 nagiori review --state owner --config network.json
 nagiori review --state node --snapshot snapshot.json
 ```
 
-| 変更例 | 実際の影響 | 端末側の判断 |
+| Example change | Effect on access | Node decision |
 |---|---|---|
-| 並べ替え | 規則の順序が変わっても、許可される相手とポートは同じ | 権限拡大の承認は不要。署名と世代の検証は行う |
-| 許可を削除 | laptopからserverへのTCP 443を禁止する | 制限を受け入れて上限を縮小する。再び許可するときは承認が必要 |
-| グループを変更 | laptopをtrustedに追加し、これまで拒否されたserverのTCP 22が許可される | laptopの送信側とserverの受信側で、それぞれ上限を超える場合に承認が必要 |
+| Reorder rules | The rule order changes, but the permitted peers and ports stay the same. | No approval for expanded access is necessary. The node still verifies the signatures and generation. |
+| Remove a permission | Block connections from laptop to server on TCP port 443. | Accept the restriction and lower the ceiling. Restoring access later requires approval. |
+| Change group membership | Adding laptop to trusted gives it access to TCP port 22 on server, which was previously blocked. | Each node needs approval if the change exceeds its own ceiling, outbound on laptop and inbound on server. |
 
-### 上限を超えた場合の手順
+### When a change exceeds the ceiling
 
-署名が正しくても上限を超えた端末は転送を停止する。上限を維持したまま最高世代を更新し、古い設定への復帰を防ぐ。
+An affected node stops forwarding even if the signatures are valid. It keeps the current ceiling and records the highest generation seen to prevent rollback to an older configuration.
 
-端末の管理者はエンジンを停止した状態で `nagiori review` の差分を確認する。許可する場合のみ、表示されたダイジェストを次の変数に入れて承認する。
+With the engine stopped, the node administrator inspects the changes using `nagiori review`. If the administrator agrees to the additional access, they set the DIGEST variable to the displayed digest and run the following command to approve it.
 
 ```text
 nagiori approve --state node --snapshot snapshot.json --digest "$DIGEST"
 ```
 
-> **運用上の注意**\
-> 最初の設定が広すぎれば、その範囲内の通信は防げない。個々の端末で行う確認には手間がかかり、片側だけが承認しても接続できない場合がある。端末の管理権限や状態ファイル自体が侵害された場合も、この上限は保護の根拠にできない。
+> **Operational considerations**\
+> If the initial configuration is too permissive, the ceiling cannot block traffic within that scope. Reviewing changes on each node takes time, and approval at just one end may leave the connection blocked. The ceiling also loses its protective value if an attacker gains administrative privileges on the node or compromises its state file.
 
-## 22　NAT越えと接続経路の自動選択
+## 22 NAT traversal and automatic path selection
 
-自宅と外出先の端末の両方がNAT配下にある場合、双方から到達できる中継を用意する。v3の `nagiori sign` で `--relay` に中継のIPv4アドレスとポートを指定し、同じ番号のTCPとUDPへ端末から接続する。
+When both a node at home and a node on the road are behind NAT, provide a relay reachable from both. In v3, pass the relay's IPv4 address and port to `nagiori sign` with `--relay`. Nodes connect to that port over both TCP and UDP.
 
-### 署名する情報と観測する情報
+### Signed configuration and observed addresses
 
-中継構成は2〜16台、内側MTUは576〜1,280バイト。全端末の `endpoint` は重複しない論理上の宛先として保持する。中継から見えたNAT変換後のアドレスは一時的な候補として扱い、署名済みの端末ID、仮想IP、WireGuard公開鍵の対応は変えない。
+A relay configuration supports 2–16 nodes and an inner MTU of 576–1,280 bytes. Each node retains a unique `endpoint` as its logical destination. The addresses the relay observes after NAT translation serve as temporary candidates. The signed binding among each node's ID, virtual IP, and WireGuard public key stays intact.
 
-| 段階 | 端末の処理 | 判断の根拠 |
+| Phase | Node behavior | Basis for the decision |
 |---|---|---|
-| 1　登録 | 中継から届いた乱数と観測アドレスを同じUDPソケットから返す | 端末別のチケットでHMACを検証し、送信元からの応答を確認 |
-| 2　鍵交換 | 端末の双方が中継へTCP接続し、第20章のTLSを端末間で確立する | 承認済みの相手と設定世代を検証。WireGuardのPSKと経路確認用の鍵を別のTLSエクスポーター出力から導出 |
-| 3　到達確認 | 仮想IP範囲や1,024未満のポートを候補から除外し、乱数を含むUDPパケットを直接送る | 経路確認用の鍵で認証した応答、送信元、乱数、連番を検証 |
-| 4　経路選択 | 直接到達が確認できるまでは中継に暗号文を送る。確認後は端末間で送る | 直接経路の有効期間が切れれば、登録が有効な中継へ戻す |
+| 1 · Registration | Return the nonce and observed address received from the relay over the same UDP socket. | Verify the HMAC with the node's ticket and confirm a response from the source address. |
+| 2 · Key exchange | Both nodes connect to the relay over TCP and establish end-to-end TLS as described in Chapter 20. | Verify the approved peer and configuration generation. Derive the WireGuard PSK and path validation key from separate TLS exporter outputs. |
+| 3 · Reachability check | Exclude addresses in the virtual IP range and ports below 1,024 from the candidates. Send a UDP packet containing a nonce directly to the peer. | Authenticate the response with the path validation key and check its source, nonce, and sequence number. |
+| 4 · Path selection | Send ciphertext through the relay until the direct path is verified, then send it directly between nodes. | When the direct path expires, return to the relay if its registration is still valid. |
 
-### 経路の切替と停止条件
+### Path switching and stop conditions
 
-直接経路は2秒間隔で確認し、最後の確認から6秒で失効する。中継には4秒間隔で応答を求め、15秒応答がなければ再登録する。端末で `--relay-only` を指定した場合は直接接続の候補交換と疎通確認を止め、データも中継経由に限定する。
+Check the direct path every 2 seconds. It expires 6 seconds after the last successful check. Request a response from the relay every 4 seconds and re-register after 15 seconds without a response. Setting `--relay-only` on a node disables direct candidate exchange and reachability checks and routes all data through the relay.
 
-> **障害時の挙動**\
-> 中継停止中も、認証済みの直接経路で応答が続けば、通信鍵と設定の期限内は利用できる。鍵更新には中継へのTCP接続が必要になる。直接経路と中継経路の両方が使えない場合や、鍵が失効した場合は転送しない。UDPが全面的に遮断された環境は対象外。
+> **Failure handling**\
+> During a relay outage, a verified direct path remains usable while it continues to respond and the traffic keys and configuration remain valid. Rekeying requires a TCP connection to the relay. Forwarding stops if both paths become unavailable or the keys expire. Environments that block all UDP traffic are out of scope.
 
-## 23　中継サーバーの配備と運用
+## 23 Relay deployment and operation
 
-中継は到達可能なホストでTCPとUDPを待ち受ける。各端末と個別に共有するチケットで中継の利用を認証する。所有者の署名鍵、端末の本人確認用秘密鍵、WireGuardのPSKを中継に渡さない。
+The relay listens on TCP and UDP on a reachable host. A separate ticket shared with each node authenticates access to the relay. Keep the owner's signing keys, node authentication private keys, and WireGuard PSKs off the relay.
 
-### チケットを作成し、役割ごとに配る
+### Creating and distributing tickets by role
 
 ```text
 nagiori relay-init --config network.json --dir tickets
 nagiori relay --listen 192.0.2.1:52200 --tickets tickets/relay.json
 ```
 
-1. **管理者**　署名対象と同じ端末一覧から、重複しない32バイトのチケットを生成する。各端末には自分用のファイルだけを、暗号化した認証済みの別経路で渡す。
-2. **中継管理者**　全端末のチケットを含む `relay.json` を保護する。上記の例ではTCPとUDPの52200番を待ち受ける。192.0.2.1は文書用アドレスなので、実際の配備先に置き換える。
-3. **端末管理者**　所有者が署名した中継先を確認し、起動時に自端末のチケットを指定する。Linuxの実通信にはTUNと経路の準備も必要になる。
+1. **Administrator** — Use the same node list the owner will sign to generate a unique 32-byte ticket for each node. Give each node only its own file over a separate channel with authentication and encryption.
+2. **Relay administrator** — Protect `relay.json`, which contains every node's ticket. In this example the relay listens on TCP and UDP port 52200. Replace 192.0.2.1, a documentation address, with the actual deployment address.
+3. **Node administrator** — Verify the relay endpoint signed by the owner and specify the node's ticket at startup. Carrying traffic on Linux also requires TUN and route setup.
 
 ```text
 nagiori up --state admin --snapshot snapshot.json \
   --ticket tickets/admin.ticket --dry-run
 ```
 
-### 中継が扱うデータ
+### Data handled by the relay
 
-| 処理 | 認証と転送 | 制限 |
+| Transport | Authentication and forwarding | Limits |
 |---|---|---|
-| TCP | 互いを指定した端末同士のストリームを接続。中継はTLSを終端しない | 接続受付からペア成立まで1.75秒、転送終了まで4秒、各方向64 KiB |
-| UDP | 認証済みの登録先への転送と候補通知。WireGuard暗号文を端末に渡す | 登録期限、連番の重複検査、送受信数の上限を設ける |
+| TCP | Join streams from two nodes that have selected each other. TLS terminates at the nodes. | From connection acceptance, allow 1.75 seconds for pairing and 4 seconds for transfer completion. Limit each direction to 64 KiB. |
+| UDP | Forward packets to authenticated registered endpoints, notify nodes of candidates, and deliver WireGuard ciphertext to nodes. | Expire registrations, check for duplicate sequence numbers, and limit the number of packets sent and received. |
 
-中継には端末ID、接続元、時刻、通信量が見える。漏えいしたチケットは再発行し、旧チケットで接続できないよう中継側の一覧も更新する。VPN参加権限の失効は第06章に従う。
+The relay can see node IDs, source addresses, timestamps, and traffic volumes. Reissue compromised tickets and update the relay's list to block connections using old tickets. Follow Chapter 06 to revoke VPN membership.
 
-上の手順とは別に、`nagiori demo --dir lab --pq auto --relay 192.0.2.1:52200` は `lab/relay.json` と `lab/admin.ticket` などを自動生成する。全役割の秘密情報を含むため、lab全体を配布しない。
+For a demo, `nagiori demo --dir lab --pq auto --relay 192.0.2.1:52200` automatically generates `lab/relay.json`, `lab/admin.ticket`, and the other ticket files. Never distribute the entire lab directory because it contains secrets for every role.
 
-## 24　ローカル管理画面でACLを確認する
+## 24 Reviewing ACLs in the local management console
 
-管理者が設定を変える前に、どの端末間でどの通信が新たに可能になるかを確認する。画面は端末のローカル環境で起動し、署名済み設定の参照と、未署名の変更案の作成を受け持つ。
+Before changing a configuration, administrators can check which nodes would gain access to which services. The console runs locally on the node and lets administrators view signed configurations and prepare unsigned proposals.
 
 ```text
 nagiori console --state lab/admin --snapshot lab/snapshot.json
 ```
 
-### 接続できる範囲と認証
+### Access and authentication
 
-待受先は `127.0.0.1` に限定する。既定ではOSが空いているポートを選び、必要に応じて `--port` で指定する。表示されたURLは同じ端末のブラウザーで開く。
+The console listens only on `127.0.0.1`. By default, the OS selects an available port. Use `--port` to specify one if needed. Open the displayed URL in a browser on the same node.
 
-起動ごとに生成したトークンを、URLのフラグメント（`#` 以降）でブラウザーに渡す。ブラウザーはAPIへの要求にBearerトークンを付ける。URLを共有したり、転送サービスで公開したりしない。端末の画面や履歴を閲覧できる人にも注意する。
+At each startup, the console generates a token and passes it to the browser in the URL fragment (the part after `#`). The browser attaches a Bearer token to API requests. Never share the URL or expose the console through a forwarding service. Consider who can see the node's screen or browser history.
 
-### 変更案の作成から配布まで
+### From draft to distribution
 
-| 操作 | 確認する情報 | 結果 |
+| Action | What to check | Result |
 |---|---|---|
-| GETで参照 | 検証済みスナップショットの端末一覧とACLを読み、対象と世代を確認する | 設定の概要が分かる。稼働中の接続を監視する機能とは区別する |
-| POSTで差分を確認 | ACLの草案を検証し、実際の許可範囲の差を求める | 規則の順序と所属グループを反映し、影響のある端末とサービスを確認できる |
-| JSONを保存 | 変更が意図した範囲に限られているかを確認する | ブラウザーから草案をダウンロードし、所有者に渡す |
+| View with GET | Read the node list and ACL from the verified snapshot. Confirm the target and generation. | The console shows a configuration summary. It does not monitor live connections. |
+| Review changes with POST | Validate the draft ACL and calculate the difference in effective access. | Identify affected nodes and services after accounting for rule order and group membership. |
+| Save JSON | Check that the changes stay within the intended scope. | Download the draft in the browser and give it to the owner. |
 
-たとえば、管理端末だけに許していたTCP 22の許可元を全端末に広げると、従来拒否されていた一般端末からの接続が増える。規則の行数が同じでも、追加される許可を確認してから草案を渡す。
+For example, expanding access to TCP port 22 from administrative nodes to all nodes allows previously blocked connections from ordinary nodes. Review the additional permissions before handing over the draft, even if the number of rules stays the same.
 
-> **誰が変更を確定するか**\
-> 管理画面は署名、承認、秘密鍵の書き換え、ネットワークへの適用を行わない。所有者はCLIで草案を再確認し、新しい世代に署名する。更新者による期限証明の発行と配布、必要な端末での承認は第21章の手順に従う。
+> **Who finalizes changes**\
+> The console cannot sign or approve changes, rewrite private keys, or apply a configuration to the network. The owner reviews the draft again in the CLI and signs a new generation. Follow Chapter 21 for lease issuance by the renewal authority, distribution, and approval on any nodes that require it.
 
-## 25　Windows・macOSでの接続
+## 25 Connecting on Windows and macOS
 
-WindowsとmacOSでは、OS固有の仮想インターフェースを使う。WireGuard、署名と期限の検証、両端でのACL、v3の固定接続と中継の処理は共通化する。LinuxでのTUNの扱いは第09章に示す。
+Windows and macOS use their native virtual network interfaces. Both platforms share the code for WireGuard, signature and expiry checks, ACL enforcement at both ends, and v3 connections with fixed endpoints or a relay. Chapter 09 covers TUN handling on Linux.
 
-### OSごとの準備と後片付け
+### Platform setup and cleanup
 
-| 対象 | 起動前の準備 | 経路の追加と撤去 |
+| Platform | Before startup | Adding and removing routes |
 |---|---|---|
-| Windows | 正規の署名付き `wintun.dll` を別途入手し、対応する `nagiori.exe` と同じ保護されたディレクトリに置く。管理者権限が必要 | WintunアダプターのGUIDとインターフェース番号を確認し、NetTCPIPのActiveStoreに経路を作る。終了時に作成した経路の属性を再確認する |
-| macOS | OS内蔵のutunとroot所有の状態を使い、sudoで起動する。既定の `mesh0` 指定時は空いているutun名をOSが決める | 専用のutunを作り、端末ごとにホスト経路を追加する。終了時には追加時と同じ宛先・インターフェースの経路だけを逆順に撤去する |
+| Windows | Obtain an authentic, signed copy of `wintun.dll` separately and put it in the same protected directory as the matching `nagiori.exe`. Administrator privileges are required. | Check the Wintun adapter GUID and interface index, then create routes in the NetTCPIP ActiveStore. Recheck the attributes of the routes created at startup before removing them on exit. |
+| macOS | Use the built-in utun interface and root-owned state. Start with sudo. With the default `mesh0` setting, the OS chooses an available utun name. | Create a dedicated utun interface and add a host route for each node. On exit, remove routes in reverse order, only if their destination and interface still match the values used at creation. |
 
-### 実機での受入手順
+### Acceptance tests on physical machines
 
-1. **変更前**　既存のIPv4アドレス、経路、既定ゲートウェイ、DNS、ファイアウォールを記録する。`nagiori up --dry-run` で競合、MTU、自分と相手の /32 を確認する。
-2. **接続中**　固定宛先でのUDP通信と、署名済みの中継先を使う接続をそれぞれ試す。既存LANへの接続を維持し、許可通信、拒否通信、鍵の更新と失効を確認する。
-3. **終了後**　Ctrl+Cで停止し、仮想インターフェースの解放と経路の復元を確認する。外部から変更された経路を削除していないか調べる。強制終了や再起動時の残存設定も別途確認する。
+1. **Before changes** — Record existing IPv4 addresses, routes, default gateway, DNS settings, and firewall configuration. Run `nagiori up --dry-run` to check for conflicts and verify the MTU and the /32 addresses of the local node and its peers.
+2. **While connected** — Test UDP traffic to fixed endpoints and connections through the signed relay endpoint separately. Check that the existing LAN remains accessible. Verify allowed and denied traffic, rekeying, and key expiry.
+3. **After shutdown** — Stop the process with Ctrl+C and confirm that the virtual interface has been released and routes restored. Check that routes modified by other software remain intact. Separately check for leftover settings after forced termination or a reboot.
 
-> **検証段階**\
-> WindowsとmacOSはビルド対象で、実機での接続、ドライバーの動作、経路の復元は未確認。通信エンジンも管理権限で動くため、既存の遠隔管理経路に依存しない隔離環境で検証する。署名済みインストーラーや常駐サービスは対象外。
+> **Validation status**\
+> Windows and macOS are build targets. Connectivity, driver behavior, and route restoration still await verification on physical machines. The traffic engine also runs with administrative privileges, so test in an isolated environment where access does not depend on an existing remote management path. Signed installers and persistent services are out of scope.

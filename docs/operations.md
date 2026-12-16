@@ -1,41 +1,69 @@
-# 署名、失効、障害時の動作
+# Signatures, revocation and recovery
 
-## 何を信頼するか
+**English** · [日本語](operations.ja.md)
 
-- 登録時の `--pq auto` でv3を固定する。設定の承認と期限証明には各役割でEd25519とML-DSA-87が必要。端末ごとの初回の許可がその後の上限になる。鍵と権限拡大の管理は [v3の手順](auto.md) を参照。
-- 登録時の `--pq required` でv2を固定する。所有者のML-DSA-65公開鍵も固定し、更新者のML-DSA-65公開鍵を構成に含める。端末ごとにML-KEM-768の鍵が必要。初期化と鍵の更新は [量子耐性モードの手順](post-quantum.md) を参照。
-- 所有者のEd25519公開鍵とネットワークIDを登録時に固定する。更新者のEd25519公開鍵は所有者が構成に署名して指定する。端末のWireGuard用X25519鍵は別に生成する。
-- 外部から受け取る文書は最大1 MiB。現段階では署名対象を固定順のJSON配列で符号化し、文書種別・版・ネットワークIDを署名に含める。期限証明は設定の署名対象のSHA-256を含む。CBOR / COSEやYAMLとの互換性はない。
-- 署名済みファイルの改変を検出できる一方、内容は暗号化していない。全端末の公開鍵、アドレス、グループ、規則が含まれる。受け渡しには認証された機密性のある経路を使い、第三者には送らない。
-- 各状態ディレクトリは所有者のみアクセス可。`secret` は32バイトの秘密鍵で、`state.json` には信頼の起点、受理した文書、最高世代などを保存する。v2・v3の `pq-secret` とv2送信側の `pair-*` を含め、ディレクトリ全体を保護する。鍵ファイルは平文。上位ディレクトリ、ファイルシステム、OS時計、実行ユーザーは信頼対象。ローカルの管理者による改変や仮想マシン全体の復元には耐えない。
-- 秘密鍵はCLI引数、診断、設定例に出さない。起動時にコアダンプを抑止し、追加権限の獲得を無効にする。メモリ全体の消去保証やハードウェア鍵分離は提供していない。
+A **manifest** is the network configuration signed by the owner. A **lease** is a short-lived authorization from the renewal authority to use that manifest. A **snapshot** contains both documents. Each node verifies its snapshot locally before forwarding traffic.
 
-## 設定値
+## Trust and key storage
 
-- ネットワークはIPv4の1範囲、端末はv1で1〜256台、v2で2〜24台、v3で2〜64台。端末ごとのグループは最大64、ルールは最大1,024件。端末ID、グループ名、ルールIDは先頭が英数字で63文字以内の英数字と `._-` に限定。仮想IPは各端末に一意の /32 を割り当てる。
-- endpoint は外側 IPv4:UDPポート。固定ピアは送信元のIPとポートの両方が一致することが必要。中継を使わないv3は全端末に固定の外側IPと同番号のTCP待受が必要。経路上で送信元IPが変わる場合は[中継モード](relay.md)を使う。v1・v2では固定先のない端末は1台まで。該当端末が固定先へ開始し、待受側は認証に成功したデータから返信先を学ぶ。一般のNAT環境での適用範囲は未検証。
-- ACLは first-match、未一致は deny。src と dst は `*` または `group:グループ名`。tcp と udp では1〜65535のportを必須とし、any ではportを省略する。any も対応するTCP・UDPだけを指す。空のルールリストは全拒否。空になったグループへの参照は同時に削除する。
-- 中継構成はv3の2〜16台、MTU 576〜1280。中継先は設定署名で固定し、端末ごとのチケットを別経路で配る。中継時は直接経路にも93バイトの追加ヘッダーと認証タグが必要。
-- 通常の仮想MTUは576〜9000。外側経路について既知の上限を使い、16バイトへの切り上げと60バイトのヘッダーを考慮する。パス全体のMTUを保証しない。IPv4断片、IPオプション、ICMP、TCP Fast Open、チェックサムを省略したUDPを受け付けない。
-- 1ピアあたり最大512フロー。新規TCPは開始側SYNで評価し、フローに合う応答だけを通す。無通信のUDPと未確立TCPは30秒、確立TCPは7,440秒、終了中のTCPは120秒で失効する。エンドホストのTCP実装によるシーケンス・ウィンドウ検証も前提とする。
+At enrollment, pin the network ID and the owner's Ed25519 public key. The owner designates the renewal authority's Ed25519 public key in the signed manifest. Generate a separate X25519 key pair for each node's WireGuard traffic.
 
-## 設定の更新
+| Enrollment option | Trust requirements |
+|---|---|
+| `--pq auto` (v3) | Pin the v3 profile. The owner signs the manifest with Ed25519 and ML-DSA-87. The renewal authority signs each lease with both algorithms. A node's initial permissions set its access limit. See the [v3 guide](auto.md) for key management and approval of expanded access. |
+| `--pq required` (v2) | Pin v2 and the owner's ML-DSA-65 public key. Include the renewal authority's ML-DSA-65 public key in the manifest. Each node needs an ML-KEM-768 key pair. See the [v2 guide](post-quantum.md) for initialization and key rotation. |
 
-v3の初回受理後は、手順3の代わりに[相互TLSによる設定同期](sync.md)を使える。更新者は期限証明を作成するたびに `nagiori publish` で配布し、端末は `nagiori up --sync-config` で取得する。この場合はローカルファイルの編集を監視しない。紛失時は配布先のクライアント証明書も無効にする。
+The maximum size for an incoming document is 1 MiB. Signatures cover fixed-order JSON arrays that include the document type, version and network ID. A lease includes the SHA-256 digest of the exact bytes the owner signed for the manifest. This format is incompatible with CBOR, COSE and YAML.
 
-v3では先に所有者が `nagiori review --state owner --config network.json` で実際に変わる許可を確認する。端末側の差分確認には `nagiori review --state node --snapshot snapshot.json` を使う。通信先の追加やグループ変更などで新しい許可が生じると、その端末全体の転送を停止する。運用中の割り込みを避けるには、新設定の配布を停止時間と合わせる。承認には端末で出力したダイジェストを使う。秘密鍵を持たない配布担当者に端末の状態ディレクトリへの書き込みを許可しない。
+**Signed documents are readable by anyone who obtains a copy.** The signatures detect tampering. The documents disclose every node's public keys, addresses, groups and rules. Use an authenticated, confidential channel and share documents only with authorized recipients.
 
-比較処理には最大8,388,608回の規則照合、差分には最大16,384範囲の上限を設けた。上限超過時は差分を切り捨てず、適用を停止する。ポリシーの複雑さを下げた新世代を発行する。
+Restrict each state directory to the account that owns it. Protect the entire directory, including the following files.
 
-1. 最新の正常な設定から編集し、ポートとグループを確認する。新しい構成は必ず世代を上げて署名する。異なる端末IDやWireGuard公開鍵への仮想IP再割当ては拒否される。WireGuardの長期鍵交換には新しいIPを用意する。
-2. 更新者は最新の署名済み構成を取得して `nagiori renew` を再実行する。設定のTTLは最長30日、証明は最長24時間。どちらも秒単位の `--ttl` で短縮できる。証明の期限は本体の期限を超えない。同じ秒の同一世代で内容の異なる証明は発行しない。
-3. snapshot.json を端末の指定パスに安全に配置する。配布先でも同一ファイルシステム上の一時ファイルに書き、原子的に置き換える。エンジンはおよそ0.5秒ごとにローカルファイルを再読込する。更新者の定期実行、配布と時刻同期は外部の運用に依存する。
-4. 同世代の期限更新では既存のフローを維持する。新世代ではフローとトンネルを全交換するため、継続許可のTCPも再接続が必要。自端末の除外や、仮想IP・ピア経路・外側ピアIP・MTUの変更により現状のTUNを再利用できない場合は停止する。リンクと待受先を再確認して起動し直す。
-5. `nagiori status` は最後に保存した状態を表示する。実行中の接続確認はエンジンの標準エラーと許可されたアプリ通信で行う。永続化後に出力だけが失敗した場合は `nagiori export --state owner --out manifest.json` または `nagiori export --state renew --out snapshot.json` で再出力できる。
+| File | Contents |
+|---|---|
+| `secret` | A 32-byte private key |
+| `state.json` | Trust anchors, accepted documents and the highest generation seen |
+| `pq-secret` | Additional private key material for v2 or v3 |
+| `pair-*` | Per-pair secrets on the sending side in v2 |
 
-## 失効と障害
+Key files are stored in plaintext. The security model assumes you trust parent directories, the filesystem, the OS clock and the account running nagiori. A local administrator can alter state, and restoring an entire virtual machine can roll it back.
 
-- 端末を紛失したら、まず両方向の拒否規則を先頭に追加して署名・配布する。その後、構成から該当端末を削除し、新しい世代を署名・配布する。v2では削除時に残りの全ペアの鍵を更新する。v3では新しい署名済みの構成を使って接続を作り直す。v2・v3で残りが1台なら停止する。接続先が更新できない場合は、古い証明の満了まで最長24時間アクセスが残り得る。緊急時は接続先のアカウント停止や既存セッション終了も併用する。
-- 読み取りエラー、壊れた文書、古い世代は有効な証明を延長しない。Linuxでは実時間とサスペンドを含むCLOCK_BOOTTIMEの両方を監視する。WindowsとmacOSでは実時間の期限に加え、各計測区間で単調時計と実時間の経過量の大きい方を加算する。時計の大幅な進みで早めに停止することがある。期限到来や正当な新世代の適用失敗でプロセスを終了する。新しい証明を取得してから再起動する。
-- 最高世代と文書を1ファイルにまとめ、一時ファイルの同期、置換、ディレクトリ同期を行う。状態を消したり古いバックアップへ戻したりすると履歴が失われる。復元時は所有者と別経路で最新世代を照合する。
-- VPNのACLはトンネルを通る通信だけに効く。物理NIC経由でも到達可能なサービスは既存のホストFWや名前空間で制限する。TUN消失後の通常経路への切替を防止するキルスイッチはない。機密通信には専用の隔離環境が必要。
+Keep private keys out of command-line arguments, diagnostics and example files. On Linux, nagiori disables core dumps and prevents the process from acquiring additional privileges at startup. It provides no hardware key isolation or guarantee of complete memory erasure.
+
+## Network and policy limits
+
+- **Addresses and identities.** Each network uses one IPv4 range. Assign a unique `/32` virtual address to each node. A network supports 1–256 nodes in v1, 2–24 in v2 and 2–64 in v3. Each node may belong to up to 64 groups. The policy can contain up to 1,024 rules. Node IDs, group names and rule IDs must start with an ASCII letter or digit and contain at most 63 characters. The remaining characters may be ASCII letters, digits, periods, underscores or hyphens.
+- **Endpoints.** Each `endpoint` specifies an outer IPv4 address and UDP port. Fixed peers must match both the expected source address and port. In v3 without a relay, every node needs a fixed outer IP and a TCP listener on the same port number as UDP. If the source IP changes in transit, use [relay mode](relay.md). In v1 and v2, at most one node may omit its endpoint. That node initiates contact with a fixed peer, which learns the return address from authenticated data. Coverage across common NAT configurations remains unverified.
+- **Access rules.** The first matching rule wins. Unmatched traffic is denied, so an empty list denies all traffic. Use `*` or `group:NAME` for `src` and `dst`. Specify a destination `port` from 1 through 65,535 for `tcp` and `udp`. Omit `port` for `any`, which covers only the supported TCP and UDP traffic. Remove references to a group when you remove its last member.
+- **Relays.** Relay mode supports 2–16 v3 nodes and an MTU of 576–1,280 bytes. The signed configuration pins the relay address. Deliver each node's ticket through a separate channel. The relay header and authentication tag add 93 bytes even on a direct path in this mode.
+- **Packet size.** The standard virtual MTU range is 576–9,000 bytes. Checks against known outer path limits account for rounding up to a multiple of 16 bytes and 60 bytes of headers. The end-to-end path MTU can still be lower. nagiori rejects IPv4 fragments, IP options, ICMP, TCP Fast Open and UDP packets without checksums.
+- **Flow tracking.** Each peer can have up to 512 tracked flows. The ACL evaluates the initiating SYN of a new TCP connection. Only replies that match a tracked flow pass. Idle UDP flows and unestablished TCP connections expire after 30 seconds, established TCP connections after 7,440 seconds and closing TCP connections after 120 seconds. The host TCP stack must also validate sequence numbers and receive windows.
+
+## Update the configuration
+
+For v3, review the change in effective permissions before signing. On the owner machine, run `nagiori review --state owner --config network.json`. To review a received snapshot on a node, run `nagiori review --state node --snapshot snapshot.json`.
+
+**A new grant stops all forwarding on the affected node until approval.** Adding a peer or changing group membership can grant access even if no rule text changes. Schedule distribution for a maintenance window and use the digest printed by the affected node to approve the change. Keep the node's state directory writable only by its owner. A distributor that handles signed files needs no access to this directory.
+
+The comparison allows up to 8,388,608 rule checks and 16,384 ranges in the result. If either limit is exceeded, nagiori stops the update without applying a partial comparison. Simplify the policy and issue a new generation.
+
+1. **Edit and sign.** Start from the latest known good configuration. Check ports and groups, then increase the generation number before signing. Each virtual IP stays bound to its original node ID and WireGuard public key. Allocate a new IP when rotating a long-term WireGuard key.
+2. **Renew the lease.** The renewal authority retrieves the latest signed manifest and runs `nagiori renew` again. A manifest can last up to 30 days and a lease up to 24 hours. Shorten either lifetime with `--ttl` in seconds. A lease can never outlive its manifest. Avoid issuing different leases for the same generation within the same second.
+3. **Distribute the snapshot.** Deliver `snapshot.json` securely to the configured path on each node. Write a temporary file on the destination filesystem and replace the snapshot atomically. The engine rereads the local file about every half second. Arrange regular renewals, file delivery and clock synchronization separately.
+4. **Check the running VPN.** A renewed lease for the same generation preserves existing flows. A new generation replaces all flows and tunnels. Even TCP connections that remain permitted must reconnect. The engine stops if the new configuration removes the local node or if changes to the virtual IP, peer routes, outer peer IPs, relay, local endpoint or MTU make the current TUN setup unusable. Check the interface, routes and listening addresses before restarting.
+5. **Verify the result.** `nagiori status` shows the last saved state. Check the engine's standard error and test permitted application traffic to confirm a live connection. If state was saved but output failed, recover the document with `nagiori export --state owner --out manifest.json` or `nagiori export --state renew --out snapshot.json`.
+
+After a v3 node accepts its first snapshot locally, [mTLS configuration sync](sync.md) can replace the file delivery in step 3. The renewal authority runs `nagiori publish` after every renewal. Each node uses `nagiori up --sync-config` to fetch updates. In this mode nagiori ignores edits to the local snapshot. Disable the node's control API client certificates if you lose it.
+
+## Revoke a lost node
+
+1. Put deny rules for the lost node at the top of the ACL in both directions. Sign and distribute the change. If you use sync, disable and revoke every control API certificate for that node.
+2. Remove the node from the configuration, sign a new generation and distribute it. In v2, rotate keys for every remaining pair. In v3, reestablish connections with the new signed configuration. Stop the network if only one node remains in v2 or v3.
+3. Check that all peers received the update. A peer that cannot fetch it may continue to allow access until the old lease expires, potentially for up to 24 hours. In an emergency, also disable accounts on destination hosts and terminate existing sessions.
+
+## Recover from failures
+
+- **Expired or rejected updates.** Read errors, malformed documents and older generations never extend a valid lease. The process exits when its lease expires or it cannot apply a valid newer generation. Obtain a fresh lease before restarting.
+- **Clock changes.** Linux checks both wall time and `CLOCK_BOOTTIME`, which includes time spent suspended. Windows and macOS check the wall-clock deadline and accumulate the greater of monotonic and wall-clock elapsed time for each interval. A large forward clock adjustment can stop the engine early.
+- **State recovery.** nagiori stores the highest generation and the accepted document in one file. It flushes a temporary file, replaces the saved file and syncs the directory where supported. Deleting state or restoring an old backup loses rollback protection for the missing history. Verify the latest generation with the owner through an independent channel before resuming.
+- **Traffic outside the VPN.** The VPN ACL applies only to tunneled traffic. Use the host firewall or network namespaces to restrict services reachable through a physical interface. There is no kill switch to prevent fallback to ordinary routes if the TUN interface disappears. Use a dedicated isolated environment for sensitive traffic.

@@ -1,37 +1,39 @@
-# UDPの経路選択と中継
+# UDP path selection and relaying
 
-v3の署名済み設定に中継先があるときに使用する。端末は鍵交換用のTCPと、経路探索・中継用のUDPで同じ中継IP・ポートを使う。[鍵交換用のTCP中継](rendezvous.md)が完了した各端末対に対し、UDPは中継経由で通信を開始する。直接経路を確認できた組だけが切り替わる。UDP自体が遮断された環境ではデータ通信は成立しない。
+**English** · [日本語](paths.ja.md)
 
-## 登録と経路の確認
+When a signed v3 configuration specifies a relay, nodes use the same relay IP address and port for TCP key exchange and for UDP path discovery and forwarding. Each pair starts sending UDP traffic through the relay after [exchanging keys over TCP](rendezvous.md). A node switches to a direct path only after verifying it. Data transfer requires UDP even when using a relay.
 
-1. 端末は自身のチケットで認証した登録要求を送る。中継は要求の乱数と、中継で新たに生成した128ビットの乱数、観測した送信元IPv4・ポートを返す。端末が同じソケットから応答し、中継が乱数と送信元の一致を確認して初めて登録が成立する。
-2. 端末は登録済みの相手をIDで指定して、UDPの送信元として観測された相手のアドレスを問い合わせる。中継が転送先として使えるのは、有効な登録を持つ端末の送信元だけ。端末が転送先IPを自由に指定する機能はない。
-3. 両端末は登録と同じUDPソケットから相互に確認パケットを送る。認証には端末間のTLSで得た専用鍵を使う。候補アドレスと送信元、両端のID、HMAC、シーケンス番号を確認し、送った乱数に対する有効な応答を得た端末が直接経路を選ぶ。
-4. 直接経路を確認できなくなると、暗号化済みのWireGuardパケットを中継経由で送る。確認は継続し、成功すれば直接経路へ戻る。経路が変わっても通信エンジンに渡す相手のエンドポイントは署名済み設定の値に固定する。再鍵交換で経路確認鍵が変わると、直接経路をあらためて確認する。
+## Registration and path verification
 
-両端末が異なる時間に経路を切り替える場合や、NATの割り当てが変わった場合は一部のパケットが失われる。再送キューは設けない。対称型NATなどで相手向けの割り当てが中継向けと異なる場合は中継を使う。
+1. A node authenticates its registration request with its ticket. The relay returns the request nonce, a fresh 128-bit nonce and the source IPv4 address and port it observed. The node must reply from the same socket. Registration succeeds only after the relay verifies the nonce and source address and port.
+2. The node looks up a registered peer by ID to obtain the UDP source address and port the relay observed for that peer. The relay can forward traffic only to the observed source of a valid registration. Nodes cannot supply an arbitrary destination IP address.
+3. Both nodes send probes to each other from the UDP sockets they used for registration. They authenticate probes with a dedicated key derived from their peer-to-peer TLS session. Each node checks the source against the candidate address and verifies both IDs, the HMAC and the sequence number. It selects the direct path after receiving a valid response to its own nonce.
+4. If a node can no longer verify the direct path, it sends encrypted WireGuard packets through the relay. It keeps probing and switches back when verification succeeds. The peer endpoint passed to the tunnel engine stays fixed at the value in the signed configuration across path changes. When rekeying changes the probe key, the node must verify the direct path again.
 
-## 時間と上限
+Packets can be lost if the two nodes switch paths at different times or if a NAT mapping changes. There is no retransmission queue. Nodes use the relay when the mapping for the peer differs from the mapping for the relay, as can happen with symmetric NAT.
 
-| 対象 | 動作 |
+## Timing and limits
+
+| Operation | Behavior |
 |---|---|
-| 初回登録・再登録 | 登録が完了するまで1秒ごとに別の乱数で試行。中継は端末ごとに最新の確認要求を最大4秒保持 |
-| 登録の維持 | 端末から4秒ごとに確認。応答が15秒間なければ再登録。中継は受信のない登録を30秒で無効化 |
-| 候補の更新 | 候補取得まで1秒ごと、取得後は4秒ごとに問い合わせる。確認がない候補は最終通知から15秒で破棄 |
-| 直接経路 | 2秒ごとに新しい乱数で確認。直近の応答から6秒経過すると中継に戻る。端末間の鍵の期限が先に来れば両経路で停止 |
-| 中継の処理量 | 1秒の集計区間ごとに全体で65,536件。端末ごとに登録関連8件、通常受信8,192件、転送先ごとに8,192件まで |
-| 経路の規模 | IPv4、2〜16台。内側MTUは最大1,280。UDPペイロードは経路用の93バイトを含め最大1,420バイト |
+| Initial registration and re-registration | Retry every second with a fresh nonce until registration succeeds. The relay retains the latest challenge for each node for up to 4 seconds. |
+| Keeping a registration active | The node checks in every 4 seconds and re-registers after 15 seconds without a response. The relay expires a registration after 30 seconds without receiving traffic. |
+| Refreshing a candidate | Query every second until a candidate arrives, then every 4 seconds. Discard an unverified candidate 15 seconds after the last announcement. |
+| Direct path | Probe every 2 seconds with a fresh nonce. Return to the relay 6 seconds after the last response. If the peer key expires first, stop traffic on both paths. |
+| Relay processing | Each 1-second window allows 65,536 packets in total. Each node can send up to 8 registration packets and 8,192 regular packets. The relay can forward up to 8,192 packets to each destination. |
+| Network size and packet limits | IPv4, 2–16 nodes. Maximum inner MTU of 1,280 bytes. Maximum UDP payload of 1,420 bytes, including 93 bytes of path overhead. |
 
-Linuxではサスペンドを含む起動後経過時間を使い、次回の処理周期で判定する。状態の変化は `path peer=server mode=relay` または `path peer=server mode=direct` の形式で表示する。
+On Linux, timers use elapsed time since boot, including time spent suspended. The node checks deadlines on the next processing cycle. It reports path changes as `path peer=server mode=relay` or `path peer=server mode=direct`.
 
-## 信頼と制約
+## Trust and restrictions
 
-経路用のヘッダーは識別子 `MSP1`、種別、送信元・宛先IDのハッシュ各16バイト、乱数16バイト、シーケンス番号8バイトを含む。ヘッダーと内容にHMAC-SHA256を付ける。中継区間は端末別のチケットで認証し、直接通信は両端だけの鍵で認証する。登録後の中継通信と直接通信は128件の受信窓で重複と古い番号を拒否する。端末はさらにWireGuardと受信ACLで内側のパケットを検証する。
+The path header contains the identifier `MSP1`, the message type, 16-byte hashes of the source and destination IDs, a 16-byte nonce and an 8-byte sequence number. An HMAC-SHA256 tag covers the header and payload. Relay traffic uses a per-node ticket for authentication. Direct traffic uses a key known only to the two peers. After registration, a 128-packet receive window rejects duplicate and stale sequence numbers on both paths. The receiving node also checks inner packets with WireGuard and its inbound ACL.
 
-中継は端末の対応関係、外側アドレス、時刻、通信量を把握でき、候補の虚偽通知や通信妨害もできる。端末では外側のポートが1,024未満の候補、オーバーレイ内、リンクローカル、マルチキャストなどへの探索を禁止する。ループバック、RFC 1918の各範囲、共有アドレス空間、試験用のTEST-NETは、中継が同じ分類に属する場合に限り候補にできる。
+The relay can see which nodes communicate, their outer addresses, timing and traffic volume. It can advertise false candidates or disrupt traffic. Nodes refuse to probe candidates with outer ports below 1,024 or addresses in the overlay, link-local or multicast ranges, among others. Loopback, each RFC 1918 range, shared address space and TEST-NET documentation addresses are eligible only when the relay belongs to the same address category.
 
-`nagiori up` に `--relay-only` を指定すると、端末は直接経路の探索と利用を止め、正規の中継は相手への候補通知も止める。中継自体には引き続き接続元が見える。チケットが第三者に渡ったときは中継の登録を更新し、該当する資格情報を交換する。
+When you pass `--relay-only` to `nagiori up`, the node neither probes nor uses direct paths. A relay that follows the protocol also stops advertising the node's candidate to peers. The relay can still see the source address. If a third party obtains a ticket, update the relay registration and replace the affected credentials.
 
-## 試験
+## Tests
 
-`cargo test --locked --bin nagiori relay::path` で候補制限、パケット長、再送拒否と処理上限を確認する。ループバックUDPを利用できる環境では `cargo test --locked --bin nagiori relay::path -- --ignored` も実行する。こちらは登録元の照合、中継転送、直接経路の双方向確認と切り替えを検証する。外部のNAT機器は使用しない。
+Run `cargo test --locked --bin nagiori relay::path` to check candidate restrictions, packet lengths, replay rejection and processing limits. Where loopback UDP is available, also run `cargo test --locked --bin nagiori relay::path -- --ignored`. These tests check registration source matching, relay forwarding, bidirectional direct path verification and path switching. They use no external NAT devices.

@@ -73,7 +73,7 @@ try {
     else sessionStorage.removeItem(storageKey);
   } else token = sessionStorage.getItem(storageKey) || '';
 } catch { /* A private browsing context can still use its initial credential. */ }
-const unauthorized = '管理用URLの認証情報が必要です。起動時に表示されたURLから開き直してください。';
+const unauthorized = 'Authentication required. Open the full URL printed when the console started.';
 async function api(path, body) {
   if (!token) throw new Error(unauthorized);
   const headers = {Authorization:'Bearer ' + token};
@@ -87,12 +87,12 @@ async function api(path, body) {
   try {
     res = await fetch('/api/' + path,options);
   } catch {
-    throw new Error('ローカル管理サーバーに接続できません。起動状態をご確認ください。');
+    throw new Error('Cannot reach the local console. Check that the server is running.');
   }
   if (res.status === 401 || res.status === 403) throw new Error(unauthorized);
   if (!res.ok) {
     const details = await res.json().catch(() => ({}));
-    throw new Error(details.error || '処理できませんでした。設定を再読み込みしてください。');
+    throw new Error(details.error || 'The request failed. Reload the configuration and try again.');
   }
   return path === 'export' ? res.blob() : res.json();
 }
@@ -108,15 +108,17 @@ function dirty() {
 }
 const groups = () => [...new Set(data.network.nodes.flatMap(n => n.groups))].sort();
 const expiry = () => new Date(Number(data.expires)*1000);
+const countLabel = (count, noun) => count + ' ' + noun + (count === 1 ? '' : 's');
 function dateText(date, full=false) {
-  const pad = n => String(n).padStart(2,'0');
-  return date.getFullYear() + '/' + pad(date.getMonth()+1) + '/' + pad(date.getDate()) + ' ' +
-    pad(date.getHours()) + ':' + pad(date.getMinutes()) + (full ? ':' + pad(date.getSeconds()) : '');
+  return new Intl.DateTimeFormat('en-US', {
+    month:'short', day:'numeric', year:'numeric', hour:'2-digit', minute:'2-digit',
+    second:full ? '2-digit' : undefined, hourCycle:'h23',
+  }).format(date);
 }
 const profile = () => ({
-  auto:['自動鍵交換','Ed25519 + ML-DSA-87','P-384 + ML-KEM-1024'],
-  required:['手動鍵配布','Ed25519 + ML-DSA-65','ML-KEM-768'],
-  disabled:['標準','Ed25519','WireGuard'],
+  auto:['Automatic key exchange','Ed25519 + ML-DSA-87','P-384 + ML-KEM-1024'],
+  required:['Manual key distribution','Ed25519 + ML-DSA-65','ML-KEM-768'],
+  disabled:['Standard','Ed25519','WireGuard'],
 })[data.profile] || [data.profile,'—','—'];
 function confirmAction(title,description,label,action) {
   $('confirm-title').textContent = title;
@@ -164,34 +166,33 @@ function renderInfo() {
   $('local-name').textContent = data.node;
   $('local-info').hidden = !data.node;
   $('node-count').textContent = $('summary-count').textContent = net.nodes.length;
-  $('map-count').textContent = net.nodes.length + ' 端末　' + groups().length + ' グループ';
+  $('map-count').textContent = countLabel(net.nodes.length, 'device') + ' · ' + countLabel(groups().length, 'group');
   const warnings = [];
-  if (expired) warnings.push('保存された設定の有効期限が切れています。');
-  if (data.local_policy_accepted === false) warnings.push('この端末ではアクセス権限が未承認です。');
+  if (expired) warnings.push('The saved configuration has expired.');
+  if (data.local_policy_accepted === false) warnings.push('Access changes need approval on this device.');
   message('warning',warnings.join(' '));
-  const generation = '第 ' + data.generation + ' 世代';
   const [mode,signature,exchange] = profile();
   const approved = data.local_policy_accepted;
-  const localStatus = approved == null ? '対象外' : approved ? '承認済み' : '未承認';
-  const keys = data.rekey_seconds ? data.rekey_seconds + ' 秒' : '—';
+  const localStatus = approved == null ? 'Not applicable' : approved ? 'Approved' : 'Pending approval';
+  const keys = data.rekey_seconds ? countLabel(data.rekey_seconds, 'second') : '—';
   facts('facts',[
-    ['仮想ネットワーク',net.cidr,'network','mono'],
+    ['Virtual network',net.cidr,'network','mono'],
     ['MTU',net.mtu + ' B','size','mono'],
-    ['設定世代',generation,'layers'],
-    ['暗号化',el('span','badge allow',mode),'lock'],
-    ['中継先',data.relay || '未設定','compare',data.relay ? 'mono' : ''],
-    ['有効期限',dateText(expiry()),'clock','mono'],
+    ['Generation',data.generation,'layers'],
+    ['Encryption',el('span','badge allow',mode),'lock'],
+    ['Relay',data.relay || 'Not set','compare',data.relay ? 'mono' : ''],
+    ['Expires',dateText(expiry()),'clock','mono'],
   ]);
   facts('signature',[
-    ['ネットワーク名',data.name],['設定世代',generation],
-    ['有効期限',dateText(expiry(),true),'','mono'],
-    ['タイムゾーン',Intl.DateTimeFormat().resolvedOptions().timeZone],
-    ['ローカル権限',el('span','badge ' + (approved == null ? '' : approved ? 'allow' : 'pending'),localStatus)],
+    ['Network',data.name],['Generation',data.generation],
+    ['Expires',dateText(expiry(),true),'','mono'],
+    ['Time zone',Intl.DateTimeFormat().resolvedOptions().timeZone],
+    ['Local approval',el('span','badge ' + (approved == null ? '' : approved ? 'allow' : 'pending'),localStatus)],
   ]);
   $('digest').textContent = data.digest;
   facts('crypto',[
-    ['プロファイル',mode + ' (' + data.profile + ')'],
-    ['署名方式',signature],['鍵交換',exchange],['通信暗号化','WireGuard'],['鍵更新間隔',keys],
+    ['Profile',mode + ' (' + data.profile + ')'],
+    ['Signatures',signature],['Key exchange',exchange],['Tunnel','WireGuard'],['Rekey interval',keys],
   ]);
 }
 function deviceSymbol(node) {
@@ -200,10 +201,10 @@ function deviceSymbol(node) {
   return 'monitor';
 }
 function identity(node) {
-  $('identity-title').textContent = node.id === data.node ? node.id + '（この端末）' : node.id;
+  $('identity-title').textContent = node.id === data.node ? node.id + ' (this device)' : node.id;
   facts('identity-facts',[
-    ['仮想 IP',node.ip,'','mono'],['グループ',node.groups.join('、') || '未所属'],
-    ['エンドポイント',node.endpoint || '未設定','','mono'],
+    ['Virtual IP',node.ip,'','mono'],['Groups',node.groups.join(', ') || 'None'],
+    ['Endpoint',node.endpoint || 'Not set','','mono'],
   ]);
   $('fingerprint').textContent = node.fingerprint;
   $('identity').showModal();
@@ -215,7 +216,7 @@ function drawMap() {
   const shown = nodes.slice(0,6);
   const n = shown.length, columns = n <= 3 ? Math.min(n,2) : w >= 490 && n>4 ? 3 : 2;
   const rows = Math.ceil(n/columns), h = Math.max(232, rows * 91);
-  const group = svg('svg',{viewBox:'0 0 ' + w + ' ' + h, width:w, height:h, role:'group','aria-label':'登録端末'});
+  const group = svg('svg',{viewBox:'0 0 ' + w + ' ' + h, width:w, height:h, role:'group','aria-label':'Registered devices'});
   const bw = Math.min(168, (w-10)/columns-10), short = bw < 145;
   const bh = short ? 54 : 62;
   const positions = shown.map((node,i) => {
@@ -235,7 +236,7 @@ function drawMap() {
   shown.forEach((node,i) => {
     const [cx,cy] = positions[i], local = node.id === data.node;
     const vertex = svg('g',{class:local?'vertex local':'vertex',role:'button',tabindex:0,
-      'aria-label':node.id+' の詳細',transform:'translate('+(cx-bw/2)+' '+(cy-bh/2)+')'});
+      'aria-label':'View details for ' + node.id,transform:'translate('+(cx-bw/2)+' '+(cy-bh/2)+')'});
     vertex.append(svg('rect',{x:0,y:3,width:bw,height:bh,rx:12,fill:'#132c4510'}),
       svg('rect',{width:bw,height:bh,rx:12,class:'outline'}));
     const inset = short ? 34 : 55;
@@ -262,7 +263,7 @@ function drawMap() {
     group.append(vertex);
   });
   parent.replaceChildren(group);
-  if (nodes.length>n) $('map-count').textContent = nodes.length + ' 端末中 ' + n + ' 端末を表示';
+  if (nodes.length>n) $('map-count').textContent = 'Showing ' + n + ' of ' + nodes.length + ' devices';
 }
 new ResizeObserver(drawMap).observe($('map'));
 function table(target,cls,headers,rows,empty) {
@@ -297,28 +298,28 @@ function devices(summary=false) {
     const name = el('div','device-name'), image = el('span','device-icon'+(local?' me':''));
     image.append(icon(deviceSymbol(node)));
     name.append(image,el('button','',node.id));
-    if (local) name.append(el('span','identity-tag','この端末'));
+    if (local) name.append(el('span','identity-tag','This device'));
     const tags = el('div','tags');
     for (const g of node.groups) tags.append(el('span','tag',g));
-    if (!node.groups.length) tags.textContent = '未所属';
+    if (!node.groups.length) tags.textContent = 'None';
     const key = node.fingerprint;
-    return {cells:[[name],[node.ip,'mono'],[tags],[node.endpoint || '未設定','mono'],
+    return {cells:[[name],[node.ip,'mono'],[tags],[node.endpoint || 'Not set','mono'],
       [key.length>15 ? key.slice(0,7)+'…'+key.slice(-6) : key,'mono finger'],[icon('right'),'arrow']],
       onClick:() => identity(node)};
   });
   table(summary?'summary-devices':'devices-list','device-table',
-    ['端末名','仮想 IP','グループ','エンドポイント','鍵の指紋',''],rows,'一致する端末がありません。');
+    ['Device','Virtual IP','Groups','Endpoint','Key fingerprint',''],rows,'No devices match your search.');
 }
 $('filter').oninput = () => devices();
 
 function badge(granted) {
-  return granted ? el('span','badge allow','許可') : el('span','badge deny','拒否');
+  return granted ? el('span','badge allow','Allow') : el('span','badge deny','Deny');
 }
-const groupName = value => value === '*' ? 'すべて' : value.slice('group:'.length);
+const groupName = value => value === '*' ? 'All devices' : value.slice('group:'.length);
 function rules() {
   const list = draft.rules;
   $('rule-count').textContent = list.length;
-  $('draft-state').textContent = dirty() ? '編集中の下書き' : '署名済み';
+  $('draft-state').textContent = dirty() ? 'Draft' : 'Signed';
   $('draft-state').classList.toggle('pending',dirty());
   $('reset').disabled = busy || !dirty();
   $('add-rule').disabled = busy || list.length >= 1024;
@@ -334,22 +335,22 @@ function rules() {
       const focus = next[delta < 0 ? 0 : 1];
       (focus.disabled ? next[2] : focus).focus();
     };
-    const up = control(rule.id+' を上へ','up',()=>move(-1));
-    const down = control(rule.id+' を下へ','down',()=>move(1));
-    const edit = control(rule.id+' を編集','edit',()=>editor(i));
-    const remove = control(rule.id+' を削除','trash',()=> confirmAction(
-      'ルールを削除しますか？', '「'+rule.id+'」を下書きから削除します。後続のルールによって通信が新たに許可される場合があります。',
-      '削除',()=>{ list.splice(i,1); changed(); }),'icon-btn remove');
+    const up = control('Move ' + rule.id + ' up','up',()=>move(-1));
+    const down = control('Move ' + rule.id + ' down','down',()=>move(1));
+    const edit = control('Edit ' + rule.id,'edit',()=>editor(i));
+    const remove = control('Delete ' + rule.id,'trash',()=> confirmAction(
+      'Delete rule?', 'Removing “' + rule.id + '” from the draft may allow traffic under a later rule.',
+      'Delete',()=>{ list.splice(i,1); changed(); }),'icon-btn remove');
     up.disabled = busy || i===0;
     down.disabled = busy || i===list.length-1;
     edit.disabled = remove.disabled = busy;
     buttons.append(up,down,edit,remove);
-    const service = rule.protocol==='any' ? '全ポート' : rule.protocol.toUpperCase()+' '+rule.port;
+    const service = rule.protocol==='any' ? 'All ports' : rule.protocol.toUpperCase()+' '+rule.port;
     return {cells:[[i+1],[rule.id],[badge(rule.action==='allow')],[groupName(rule.src)],
       [groupName(rule.dst)],[service],[buttons]]};
   });
-  table('rule-list','rules-table',['順序','ルール ID','動作','送信元','宛先','通信先ポート','操作'],rows,
-    'ルールがないため、すべての新規通信を拒否します。');
+  table('rule-list','rules-table',['Order','Rule ID','Action','Source','Destination','Destination port','Options'],rows,
+    'With no rules, the network denies all new connections.');
 }
 function changed() {
   reviewed = null;
@@ -363,8 +364,8 @@ function restoreDraft() {
   draft = structuredClone(data.network.policy);
   changed();
 }
-$('reset').onclick = () => confirmAction('下書きを破棄しますか？',
-  '編集内容を破棄し、保存された署名済みのルールに戻します。','破棄',restoreDraft);
+$('reset').onclick = () => confirmAction('Discard draft?',
+  'This will discard your changes and restore the signed rules.','Discard',restoreDraft);
 $('add-rule').onclick = () => editor(-1);
 function protocolChange() {
   const any = $('rule-protocol').value === 'any';
@@ -377,12 +378,12 @@ $('rule-id').oninput = () => $('rule-id').setCustomValidity('');
 function editor(i) {
   editing = i;
   const rule = draft.rules[i] || {id:'',action:'deny',src:'*',dst:'*',protocol:'tcp'};
-  $('editor-title').textContent = i<0 ? 'ルールを追加' : 'ルールを編集';
-  $('form-hint').textContent = i<0 ? '新しいルールは末尾に追加されます。優先順位は一覧で変更できます。' :
-    '優先順位を変えずに、このルールを更新します。';
+  $('editor-title').textContent = i<0 ? 'Add rule' : 'Edit rule';
+  $('form-hint').textContent = i<0 ? 'New rules go at the end of the list. Move a rule up to give it higher priority.' :
+    'The rule will keep its position in the list.';
   for (const side of ['src','dst']) {
     const selector = $('rule-'+side);
-    selector.replaceChildren(new Option('すべて','*'),...groups().map(g=> new Option(g,'group:'+g)));
+    selector.replaceChildren(new Option('All devices','*'),...groups().map(g=> new Option(g,'group:'+g)));
     selector.value = rule[side];
   }
   $('rule-id').value = rule.id;
@@ -399,7 +400,7 @@ $('rule-form').onsubmit = event => {
   const id = $('rule-id').value;
   const unique = !draft.rules.some((r,i)=>r.id===id && i!==editing);
   if (!unique || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id)) {
-    $('rule-id').setCustomValidity(unique?'先頭は半角英数字、以降は半角英数字と - . _ を使用できます。':'このルール ID は使用済みです。');
+    $('rule-id').setCustomValidity(unique?$('rule-id').title:'This rule ID is already in use.');
     $('rule-id').reportValidity();
     return;
   }
@@ -416,13 +417,13 @@ const pageSize = 25;
 function drawChanges() {
   const changes = reviewed.changes, start = diffPage*pageSize;
   const granted = changes.filter(c=>c.granted).length;
-  $('effect-summary').replaceChildren(el('span','badge allow','新たに許可 '+granted),
-    el('span','badge deny','許可を取り消し '+(changes.length-granted)));
+  $('effect-summary').replaceChildren(el('span','badge allow','Granted '+granted),
+    el('span','badge deny','Revoked '+(changes.length-granted)));
   const rows = changes.slice(start,start+pageSize).map(c=>({
-    cells:[[el('span',c.granted?'badge allow':'badge deny',c.granted?'新たに許可':'許可を取り消し')],[c.src],[c.dst],
+    cells:[[el('span',c.granted?'badge allow':'badge deny',c.granted?'Granted':'Revoked')],[c.src],[c.dst],
       [c.protocol.toUpperCase()+' '+ c.port_start+(c.port_start===c.port_end?'':' – '+c.port_end),'mono']]
   }));
-  table('effects','effects-table',['変更内容','送信元','宛先','通信先ポート'],rows,'現在の登録端末間で、通信の許可範囲に変更はありません。');
+  table('effects','effects-table',['Change','Source','Destination','Destination port'],rows,'Access between registered devices stays the same.');
   $('pagination').hidden = changes.length<=pageSize;
   $('prev').disabled = diffPage===0;
   $('next').disabled = start+pageSize>=changes.length;
@@ -457,10 +458,10 @@ async function submit(download) {
       link.click();
       link.remove();
       setTimeout(()=>URL.revokeObjectURL(link.href),30000);
-      message('export-state','network.json のダウンロードを開始しました。');
+      message('export-state','Downloading network.json…');
     } else {
       const result = await api('review',payload);
-      if (!result.digest || !Array.isArray(result.changes)) throw new Error('変更内容を確認できませんでした。');
+      if (!result.digest || !Array.isArray(result.changes)) throw new Error('Could not review the changes.');
       reviewed = result;
       diffPage = 0;
       drawChanges();
@@ -483,7 +484,7 @@ async function load() {
   try {
     const current = await api('network');
     if (!current?.digest || !Array.isArray(current.network?.nodes) || !Array.isArray(current.network?.policy?.rules)) {
-      throw new Error('署名済みの設定を取得できませんでした。');
+      throw new Error('Could not load the signed configuration.');
     }
     data = current;
     restoreDraft();
@@ -500,7 +501,7 @@ async function load() {
   }
 }
 $('refresh').onclick = () => {
-  if (dirty()) confirmAction('設定を再読み込みしますか？','再読み込みすると編集中の下書きは失われます。','再読み込み',load);
+  if (dirty()) confirmAction('Reload configuration?','Reloading will discard your draft.','Reload',load);
   else load();
 };
 setInterval(()=>{ if (data) renderInfo(); },30000);

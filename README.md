@@ -1,33 +1,35 @@
 # nagiori
 
-nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメッシュVPNです。v3 では量子耐性のある方式を組み合わせて通信鍵を自動更新します。NAT 配下では端末間の直接接続を試し、到達できない場合は自分で運用するサーバーが暗号化済みの通信を中継します。
+**English** · [日本語](README.ja.md)
 
-[基本設計書](docs/nagiori-design.md) · [設計書PDF](docs/nagiori-design.pdf) · [管理画面](docs/console.md) · [検証結果](docs/verification.md)
+nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes automatically rotate shared keys using hybrid post-quantum key exchange. In relay mode, nodes behind NAT try a direct path and fall back to your own relay for encrypted traffic.
 
-[ダウンロード](https://github.com/penguin425/nagiori/releases) · [リリース手順とSHA-256の確認](docs/release.md) · [脆弱性の非公開報告](SECURITY.md)
+**For isolated testing only.** The key exchange and additional authentication used in v3 have not been independently audited. Keep production networks and sensitive data out of the test environment.
 
-**隔離環境向けの検証版です。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。実際の業務ネットワークや機密データには使用しないでください。
+[Downloads](https://github.com/penguin425/nagiori/releases) · [Verify a release](docs/release.md) · [Security reports](SECURITY.md) · [Design](docs/nagiori-design.md) · [PDF](docs/nagiori-design.pdf) · [Test results](docs/verification.md)
 
-## メッシュVPNの比較
+## How nagiori compares
 
-nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
+In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.
 
-| 比較項目 | [nagiori 0.4.0・v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| Feature | [nagiori 0.4.0 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
-| 管理と設定配布 | 初回は手動。以降は[署名済み設定を自動取得](docs/sync.md)するか手動で配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
-| アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
-| 直結できない場合 | [自前の中継](docs/relay.md)を使用。TCP と UDP の両方が必要 | [Peer Relay または DERP](https://tailscale.com/docs/reference/connection-types) で中継 | [Relay Service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) で中継 |
-| 量子耐性鍵交換 | P-384 ＋ ML-KEM-1024 が必須 | [両端が v1.106 以降](https://tailscale.com/docs/concepts/post-quantum-cryptography)で X25519 ＋ ML-KEM-768 を自動使用 | [実験機能](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23)で X25519 ＋ ML-KEM-1024 を選択可能 |
-| 相手が量子耐性鍵交換に未対応 | 接続を拒否 | 標準の WireGuard で接続 | 従来方式で接続。厳格モードでは拒否 |
-| 主な対応 OS | Linux で通信を検証。[Windows x64・macOS 13 以降](docs/desktop.md)はビルドのみ | Linux、Windows、macOS、iOS、Android | Linux、Windows、macOS、iOS、Android |
+| Configuration | Manual enrollment, then [signed sync](docs/sync.md) or file delivery | Managed coordination service | Hosted or self-hosted management server |
+| Access control | First matching allow or deny rule. Nodes approve new access locally | [Grants and ACLs](https://tailscale.com/docs/features/access-control/grants/grants-explained) combine matching permissions | Policies between groups |
+| Relay fallback | [Self-hosted relay](docs/relay.md) requires TCP and UDP | [Peer relay or DERP](https://tailscale.com/docs/reference/connection-types) | [Relay service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) |
+| Post-quantum key exchange | P-384 + ML-KEM-1024 required | X25519 + ML-KEM-768 automatically [when both peers run v1.106 or later](https://tailscale.com/docs/concepts/post-quantum-cryptography) | [Experimental](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23) X25519 + ML-KEM-1024 |
+| Peer lacks post-quantum support | Refuses the connection | Uses standard WireGuard | Falls back to classical exchange unless strict mode is enabled |
+| Platforms | Traffic tested on Linux. [Windows x64 and macOS 13+](docs/desktop.md) builds available, pending on-device tests | Linux, Windows, macOS, iOS, Android | Linux, Windows, macOS, iOS, Android |
 
-2026年12月16日時点の公開資料と実装に基づきます。nagiori の比較対象は **`--pq auto` を指定した v3** です。省略時は v1 で、量子耐性鍵交換と権限拡大時の端末承認は無効です。
+This comparison reflects public documentation and source code as of December 16, 2026. The nagiori column assumes **v3 with `--pq auto`**. Omitting `--pq` selects v1, which lacks post-quantum key exchange and local approval for new access.
 
-[TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
+[TailRemote](https://github.com/LewisOrton/tailremote) provides browser-based remote desktop access over an existing LAN or VPN.
 
-## Linuxでソースから始める
+## Get started on Linux
 
-Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順でビルドした場合、実行時にOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。GitHub Releases の配布版と同様に OpenSSL を組み込む場合は、Perl と make を用意し、`cargo build` に `--features vendored-openssl` を追加する。
+Download and unpack a [release](https://github.com/penguin425/nagiori/releases) or build from source. Run the examples from the `nagiori` directory.
+
+A source build requires stable Rust, Cargo, a C toolchain, pkg-config, and OpenSSL 3.5 or later with development headers (`libssl-dev` on Debian). The following build links to the system's `libssl.so.3` and `libcrypto.so.3`. To bundle OpenSSL as the release builds do, install Perl and make, then add `--features vendored-openssl` to the build command.
 
 ```sh
 git clone https://github.com/penguin425/nagiori.git
@@ -37,18 +39,21 @@ install -Dm755 target/release/nagiori bin/nagiori
 bin/nagiori --version
 ```
 
-旧版のコマンド名 `mesh` を `nagiori` に変更した。既存の状態ディレクトリ、鍵、署名済み設定はそのまま使える。既定の仮想インターフェース名は互換性のため `mesh0` を維持する。
+The executable was renamed from `mesh` to `nagiori`. Existing state directories, keys, and signed configurations still work. The default interface name remains `mesh0`.
 
-## 0.4.0で試せる操作
+### Try local approval offline
 
-| 目的 | 実装と手順 |
-|---|---|
-| NAT配下の端末をつなぐ | [中継の準備とLinux試験](docs/relay.md)を参照。v3の2〜16台、IPv4、MTU 1280以下。外向きのTCPとUDPが必要 |
-| 直結が途切れたときに通信を続ける | 直結を2秒ごとに確認し、最後の応答から6秒で中継へ戻す。直接探索を止めるには `--relay-only` を指定 |
-| 署名済み設定から権限変更を調べる | [管理画面](docs/console.md)で構成・鍵の指紋を確認し、ルール変更後の許可・拒否の差分を確認して草案を保存 |
-| 別のOSで接続を試す | [WindowsはWintun、macOSはutun](docs/desktop.md)を使用。Windowsの署名済みDLLは別途用意する |
+With Python 3 and the compiled CLI, you can run the demo as a regular user without a TUN device, an external account, or network access.
 
-Linuxでは次のコマンドで管理画面を試せる。表示されたURLは認証情報を含むため、自分の端末だけで開く。試験後はCtrl+Cで終了する。中継の起動やTUNの準備は不要。
+```bash
+python3 -B tests/approval_demo.py bin/nagiori
+```
+
+The demo creates three nodes, grants access to TCP port 22 through a group change, and shows how both endpoints initially reject the new permission. It then simulates separate approvals and revokes the permission. It removes its temporary keys and configuration on exit.
+
+### Inspect a signed network in the console
+
+Use the [local console](docs/console.md) to check public key fingerprints, edit a draft policy, and see which connections would change. No running relay or TUN device is needed.
 
 ```sh
 lab="$(mktemp -d)/lab"
@@ -56,69 +61,67 @@ bin/nagiori demo --dir "$lab" --pq auto --relay 192.0.2.1:52200
 bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
 ```
 
-![ローカル管理画面](docs/console.png)
+Open the URL on the same machine. It contains a credential, so keep it private. Press Ctrl+C to stop the server. Keep the lab directory private and discard it when finished. It contains the private keys for every role.
 
-## 端末ごとの承認を試す
+![Local console showing a three-node test network](docs/console.png)
 
-`nagiori` ディレクトリで実行する。Python 3とビルド済みのCLIだけを使う。TUN、外部アカウント、ネットワーク接続、管理権限は不要。実行後にデモ用の鍵と構成を削除する。
+## Choose a profile at enrollment
 
-```bash
-python3 -B tests/approval_demo.py bin/nagiori
-```
-
-デモでは3台分の鍵と署名済みの設定を作成し、グループ変更によるTCP 22番の許可、両端での拒否、個別承認、権限の取り消しを順番に確認する。実際に通信する場合は次の試験を使う。
-
-| 登録時の選択 | 鍵と設定署名 | 端末での権限拡大の承認 |
+| Profile | Keys and signatures | Approval for new access |
 |---|---|---|
-| [v3 `--pq auto`](docs/auto.md) | 端末ごとにEd25519とML-DSA-87で相互認証。P-384とML-KEM-1024でペア鍵を自動更新。設定も両方式で署名 | 初回受理が基準。以後は新しい通信許可に限り必要 |
-| [v2 `--pq required`](docs/post-quantum.md) | ML-KEM-768の手動配布。Ed25519とML-DSA-65で設定に署名 | なし |
-| v1 `--pq disabled`（省略時） | 従来のWireGuardとEd25519 | なし |
+| [v3 `--pq auto`](docs/auto.md) | Mutual authentication and configuration signatures use Ed25519 and ML-DSA-87. P-384 and ML-KEM-1024 rotate keys for each pair of peers | The first accepted configuration sets the baseline. Later grants require local approval |
+| [v2 `--pq required`](docs/post-quantum.md) | Manual ML-KEM-768 provisioning. Ed25519 and ML-DSA-65 sign configurations | None |
+| v1 `--pq disabled` (default) | Standard WireGuard and Ed25519 | None |
 
-v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。v1・v2は引き続き手動で配布する。v3も初回は手動で配布する。
+In v3, `auto` means automatic key rotation. Nodes refuse to downgrade for an incompatible peer. To change profiles, enroll again in a new state directory. Distribute signed files manually for v1, v2, and the first v3 configuration.
 
-### NAT配下で設定と接続要求を受け取る
+### Receive configuration updates and connection requests behind NAT
 
-登録済みのv3端末から、Cloudflare Workers と D1 で運用する管理APIに相互TLSで接続できる。既定は定期取得で、Durable Objects は不要。WebSocketの即時通知を追加しても、切断中は定期取得が続く。接続要求は署名と両端のACLを確認して表示する。要求を受けただけでポートを開けたり、権限を追加したりすることはない。
+After enrollment, v3 nodes can make outbound mutual TLS connections to a control service on Cloudflare Workers and D1. The default polling mode needs no Durable Objects. Optional WebSocket notifications prompt immediate checks. Polling continues if the socket disconnects.
 
-[設定と試験の手順](docs/sync.md)では、VPNを起動せずに試せる `sync` と、起動中に更新を反映する `up --sync-config` を紹介する。VPNのデータ経路には引き続き固定接続か[中継モード](docs/relay.md)を使う。
+Both endpoints check access policies. The receiving node verifies the signed request before displaying it. Receiving a request never opens a port or grants access. Follow the [sync guide](docs/sync.md) to run `sync` on its own or apply updates to a running VPN with `up --sync-config`.
 
-## 3台での実通信試験
+### Connect peers
 
-Linux x86-64での検証手順。配布版には `bin/nagiori` を同梱。ソースから作る場合は後述のビルド後、`bin/nagiori` を `target/release/nagiori` に読み替える。
+| Goal | How it works |
+|---|---|
+| Connect nodes behind NAT | [Set up a relay](docs/relay.md) for 2–16 v3 nodes over IPv4. Use an MTU of 1280 or less and allow outbound TCP and UDP. |
+| Keep traffic flowing after a direct path fails | Relay mode checks the direct path every two seconds and falls back six seconds after the last response. Use `--relay-only` to disable direct probes. |
+| Test a desktop build | [Windows uses Wintun and macOS uses utun](docs/desktop.md). Install the signed Wintun DLL separately on Windows. |
 
-必要なものは Python 3.12以上、iproute2、util-linux（unshare、setpriv）、/dev/net/tun、非特権ユーザー名前空間とネットワーク名前空間を利用できるLinux。通常ユーザーで実行する。
+## Test three nodes with real traffic
+
+These Linux x86-64 tests require Python 3.12+, iproute2, util-linux (`unshare` and `setpriv`), `/dev/net/tun`, and support for unprivileged user and network namespaces. Run as a regular user.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py --auto --outage bin/nagiori
 ```
 
-この試験は鍵の更新間隔を5秒に短縮し、TCP接続を維持したまま全ペアで更新する。次に1組だけ鍵交換用TCPを遮断し、その組が鍵の期限切れで停止し、解除後に自動で再接続することを確認する。遮断中も他のペアは動作する。
+The test shortens the rekey interval to five seconds and keeps TCP connections open while each pair rotates keys. It blocks the key exchange TCP connection for one pair, verifies that traffic stops when its keys expire, then restores the path and checks automatic recovery. Other pairs keep working.
 
-別の試験では、署名済みの許可拡大を受け取った2台のエンジンが停止する。両端の承認を模擬して再起動し、TCP 22番の疎通を確認する。
+A separate test checks that a signed grant stops both affected engines until each endpoint approves it. The test simulates those approvals, restarts the engines, and checks TCP port 22.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py --guard bin/nagiori
 ```
 
-v2を再試験する場合は `--auto --outage` を `--pq` に変更し、v1はオプションを外す。下表は権限の取り消しを含む通常の試験を示す。
+For the standard v3 test, use `--auto` alone. Use `--pq` for v2 or omit both flags for v1. Each run creates private namespaces, a virtual bridge, veth pairs, and temporary TUN devices. All three engines drop privileges. The tests exchange data over real sockets. Ports 22 and 443 run test listeners without SSH or HTTPS authentication.
 
-試験用に新しいネットワーク名前空間、仮想ブリッジ、veth、非永続TUNを作成する。3つの通信エンジンは管理権限を落とした状態で起動する。実際のTCP・UDPソケットを使ってデータを照合する。22番と443番はテスト用のTCPリスナーで、SSHやHTTPSの認証処理は行わない。
-
-| 送信元 | 宛先 | 初期状態 | 設定の変更後 |
+| Source | Destination | Initially | After a policy change |
 |---|---|---|---|
-| admin | server TCP 22 | 許可 | 第2世代で既存接続・新規接続とも遮断 |
-| laptop | server TCP 22 | 拒否 | 拒否のまま |
-| laptop | server TCP 443 | 許可 | 第2世代でも再接続可能 |
-| server | laptop TCP 443 | 拒否 | 逆向きの新規接続は未許可 |
-| laptop | server UDP 5300 | v3は許可、v1・v2は拒否 | 全方式で許可。戻り通信を検査 |
+| admin | server TCP 22 | Allowed | Generation 2 blocks existing and new connections |
+| laptop | server TCP 22 | Denied | Still denied |
+| laptop | server TCP 443 | Allowed | Can reconnect in generation 2 |
+| server | laptop TCP 443 | Denied | A new connection in this direction is still denied |
+| laptop | server UDP 5300 | Allowed in v3, denied in v1 and v2 | Allowed in all profiles, with replies checked |
 
-最後の世代は試験のため有効期間をv3で15秒、v1・v2で8秒に設定している。期限切れによる停止は正常な動作。最後に `PASS   all TUN interfaces removed, original IPv4 routes restored` が表示され、試験全体が終了コード0で完了することを確認する。
+The last lease deliberately expires after 15 seconds in v3 or 8 seconds in v1 and v2. A successful test stops the engines, prints `PASS   all TUN interfaces removed, original IPv4 routes restored`, and exits with status 0.
 
-環境がユーザー名前空間を禁止している場合でも、次の鍵生成、署名検証、ACL評価、RustテストはTUNなしで利用できる。
+## Evaluate a policy without changing the host
 
-## OS設定を変更せずポリシーを試す
+These commands work without a TUN device. They create a new disposable lab, display the local state, and check three connections against a draft.
 
 ```bash
 lab="$(mktemp -d)/lab"
@@ -129,17 +132,17 @@ bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 4
 bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 22
 ```
 
-最後の行は意図的に拒否され、終了コード1を返す。`eval` は指定した草案を評価する。署名の受理と有効化には使わない。 `demo` は毎回別の鍵を生成し、3端末と所有者・更新者の秘密鍵を同じ一時領域に作る。ディレクトリは使い捨てとし、共有しない。デモ終了後も手動作成した領域は残る。
+The last command intentionally returns exit code 1 for denied access. `eval` only evaluates the draft. Use `accept` to verify and store a signed snapshot. Unlike the offline approval demo, `nagiori demo` leaves its temporary directory in place. Protect and discard the keys when finished.
 
-次の操作はLinuxの経路とインターフェースを読み取り、競合がなければ変更計画のJSONを出力する。非標準のポリシールーティングやVRF、重複する経路、既知のMTU超過、Netlinkを読めない環境では中止する。
+On Linux the following command inspects routes and interfaces and prints a proposed plan in JSON. It stops if Netlink is inaccessible or if it detects conflicting routes, unsupported policy routing, a VRF, or a known MTU problem.
 
 ```bash
 bin/nagiori up --dry-run --state "$lab/admin" --snapshot "$lab/snapshot.json"
 ```
 
-## ビルドと再試験
+## Build and run the test suite
 
-Rustの新しいstable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダー（Debianではlibssl-dev）が必要。検証時は rustc 1.100.1、Debian 13、x86-64 を使用した。初回のCargo依存取得にはネットワーク接続が必要。
+The reference environment used Rust 1.100.1 on Debian 13 x86-64. Cargo needs network access the first time it downloads dependencies. The NAT tests also require [iptables and kernel SNAT support](docs/relay.md).
 
 ```bash
 cargo build --release --locked
@@ -163,66 +166,70 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/netns.py target/release/nagiori
 ```
 
-互換モードに限り、外部のwireguard-goを利用する任意の相互接続試験もある。テスト用の使い捨て端末で実行する。独立したマウント名前空間を作ってから、その中だけで制御ソケット用の一時的な /run を用意する。WireGuard側でのMTU設定のため、wireguard-goプロセスに限り試験用名前空間のNET_ADMINを保持する。
+The [sync tests](docs/sync.md) cover the Worker, mutual TLS, notification delivery, and live policy updates.
+
+There is also an optional v1 interoperability test with `wireguard-go`. Run it on a disposable test machine. It creates a private mount namespace and a temporary `/run` for control sockets. Only the `wireguard-go` process retains `NET_ADMIN` inside the test namespace to set the MTU.
 
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/interop.py "$(command -v wireguard-go)" target/release/nagiori
 ```
 
-## 互換モードで個別の鍵を作る
+## Provision v1 keys manually
 
-以下はv1専用。v3では [自動鍵交換と端末承認の手順](docs/auto.md)、v2では [量子耐性モードの手順](docs/post-quantum.md) に従う。
+This procedure is for v1. For newer profiles, follow the [v3 enrollment and approval guide](docs/auto.md) or the [v2 provisioning guide](docs/post-quantum.md).
 
-v1は署名済みファイルを手動で配布する。下の例で同じ変数名を用いた公開鍵は、各実行場所に別経路で照合した値を渡す。各 `--state` の親は信頼できるローカルディレクトリとし、新規作成時の状態ディレクトリは存在しないこと。初期化で表示する値は32バイトの公開鍵を16進表記したもの。
+Distribute v1 signed documents manually. Transfer and verify public keys out of band wherever examples reuse a variable on another machine. Each state directory needs a trusted local parent and must be absent before initialization. The public keys printed at initialization are 32 bytes encoded in hexadecimal.
 
-1. 所有者はオフラインの端末で初期化する。
+1. Initialize the owner on an offline machine.
 
    ```bash
    owner_pub=$(bin/nagiori init --state owner --role owner --network office)
    ```
 
-2. 独立した更新端末と各参加端末で所有者の公開鍵を固定する。端末IDは admin、laptop、server など端末ごとに変える。
+2. Pin the owner key on a separate renewal authority and on each node. Choose a unique node ID such as `admin`, `laptop`, or `server`.
 
    ```bash
    renew_pub=$(bin/nagiori init --state renew --role renew --network office --owner-key "$owner_pub")
    bin/nagiori init --state admin --role node --network office --owner-key "$owner_pub" --node admin
    ```
 
-3. 所有者は [設定例](crates/policy/examples/network.json) を network.json にコピーする。全端末の public_key を各端末で照合した値に置き換え、外側の endpoint、仮想IP、グループ、ACLを確認する。例の鍵はテスト用のため、そのままの署名を拒否する。設定の詳細は [運用と制約](docs/operations.md) を参照。
+3. On the owner machine, copy the [example](crates/policy/examples/network.json) to `network.json`. Replace every `public_key` with the corresponding verified key. The signer rejects the sample keys. Review the outer endpoints, virtual IPs, groups, and ACLs against the [operating constraints](docs/operations.md).
 
    ```bash
    bin/nagiori sign --state owner --config network.json --generation 1 \
      --renew-key "$renew_pub" --out manifest.json
    ```
 
-4. 更新者は受け取った manifest.json の署名を検証し、期限証明を添えて配布する。更新者はネットワークID・所有者署名・最高世代を確認し、受理済みの世代より古い構成には発行しない。
+4. The renewal authority checks the network ID, owner signature, and highest accepted generation. It issues a lease and distributes the snapshot. It refuses to issue a lease for an older generation.
 
    ```bash
    bin/nagiori renew --state renew --manifest manifest.json --out snapshot.json
    ```
 
-5. 各端末は snapshot.json を検証して保存する。自端末が除外された正規の新世代も、古い許可に戻らないよう記録する。
+5. Each node verifies and records the snapshot. Even a signed generation that removes the local node advances its checkpoint, preventing a return to older permissions.
 
    ```bash
    bin/nagiori accept --state admin --snapshot snapshot.json
    bin/nagiori up --dry-run --state admin --snapshot snapshot.json
    ```
 
-Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準入出力で受け取り、フォアグラウンドで動く。手動で起動する場合は [隔離環境のTUNランチャー](crates/net/README.md) を参照。終了はSIGTERMまたはCtrl+C。通常のホストで自動的にネットワークを設定する常駐サービスは含まない。
+On Linux, `nagiori up` runs in the foreground with a TUN device on standard input and output. See the [isolated TUN launcher](crates/net/README.md). Stop it with SIGTERM or Ctrl+C. This release has no background service to configure the host automatically.
 
-## 実装の範囲
+## Implementation and limits
 
-- 基本設計書 Rev. 0.4 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
-- 第19〜21章の実装は [TLSの相互認証](src/auto/tls.rs)、[鍵の更新と期限管理](src/auto/rotate.rs)、[アクセス差分](crates/policy/src/impact.rs)、[端末の承認](src/review.rs) を参照。
-- [検証結果と基本設計書への対応](docs/verification.md)
-- [信頼の前提、期限、失効、運用上の制約](docs/operations.md)
-- [ペア鍵の生成と照合](src/pq.rs) と [ML-DSAの署名処理](crates/trust/src/pq.rs) は基本設計書の第16〜18章に対応する。
-- 署名と鍵管理は [nagiori-trust](crates/trust/src/lib.rs) と [ローカル状態](src/store.rs)、通信は [nagiori-wire](crates/wire/src/lib.rs) と [イベントループ](src/runtime.rs) が担当する。
-- [nagiori-policy](crates/policy/src/lib.rs) が新規フローのACLを評価し、[nagiori-packet](crates/packet/src/lib.rs) が両方向のフローを管理する。[nagiori-net](crates/net/src/lib.rs) はOS側を検査する。
+- The [design](docs/nagiori-design.md) covers [pairwise keys](src/pq.rs) and [ML-DSA signatures](crates/trust/src/pq.rs) in chapters 16–18.
+- Chapters 19–21 cover [mutual TLS](src/auto/tls.rs), [key rotation](src/auto/rotate.rs), [access changes](crates/policy/src/impact.rs), and [local approval](src/review.rs).
+- Chapters 22–25 cover the [relay](src/relay.rs), [path selection](src/relay/path.rs), [console](src/console.rs), and [desktop client](src/desktop.rs).
+- [nagiori-trust](crates/trust/src/lib.rs) and the [local store](src/store.rs) handle signatures and keys. [nagiori-wire](crates/wire/src/lib.rs) and the [event loop](src/runtime.rs) handle traffic.
+- [nagiori-policy](crates/policy/src/lib.rs) evaluates new flows. [nagiori-packet](crates/packet/src/lib.rs) tracks both directions. [nagiori-net](crates/net/src/lib.rs) checks the host network.
 
-自動登録、複数組織を扱う管理サービス、接続要求による自動経路確立、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、経路MTU自動探索、管理画面からの署名・配布は未実装。外部監査と性能測定も未実施。
+The [test report](docs/verification.md) and [operations guide](docs/operations.md) describe coverage, trust assumptions, expiration, and revocation.
 
-## ライセンス
+Open work includes automatic enrollment, multi-tenant management, path setup triggered by a connection request, standard STUN/TURN interoperability, HTTPS relaying when UDP is unavailable, DNS integration, IPv6, path MTU discovery, and signing or publishing from the console. Independent security review and performance benchmarks are still pending.
 
-[MIT License](LICENSE) © 2026 KAORU。依存ライブラリにはそれぞれのライセンスが適用される。
+## Contributing and license
+
+Read the [contribution guide](CONTRIBUTING.md) before opening a pull request. Report suspected vulnerabilities [privately](SECURITY.md).
+
+[MIT License](LICENSE) © 2026 KAORU. Dependencies retain their own licenses.

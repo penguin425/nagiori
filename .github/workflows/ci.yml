@@ -211,5 +211,5 @@ jobs:
           flags=()
           if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --verify-tag --generate-notes --title "nagiori $VERSION" \
-            --notes "隔離環境向けの検証版です。Windows 版の Wintun DLL は別途用意してください。" \
+            --notes "For isolated testing only. Windows users must install the signed Wintun DLL separately." \
             "${flags[@]}" "${files[@]}" "$base-SHA256SUMS.txt"

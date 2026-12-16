@@ -1,10 +1,12 @@
-# NAT配下での接続と中継
+# Connecting through NAT with a relay
 
-v3で中継先を署名対象に含めると、端末は外向きに接続して鍵を交換し、直結できる組だけデータを直接送る。UDPのポート転送設定は不要。中継は1ネットワークに1台で、各端末から同じIPv4・ポートのTCPとUDPに到達できることが前提となる。UDP全面遮断、IPv6専用回線、HTTPプロキシのみの環境には対応しない。
+**English** · [日本語](relay.ja.md)
 
-## Linuxの隔離試験を実行する
+When the owner signs a v3 configuration that specifies a relay, nodes open outbound connections for key exchange. Pairs that can establish a direct path send data directly. You do not need to configure UDP port forwarding. Each network uses one relay. All nodes must be able to reach it over both TCP and UDP at the same IPv4 address and port. Networks that block all UDP, provide only IPv6 or require an HTTP proxy for all traffic are unsupported.
 
-[READMEのLinux試験環境](../README.md)に加え、iptables とカーネルのSNAT機能が必要。3台に独立した送信元アドレス変換を設定し、別の名前空間で中継を起動する。テスト用アドレスと秘密鍵はその試験中だけ使用する。
+## Run the isolated Linux tests
+
+In addition to the [Linux test prerequisites](../README.md), you need iptables and kernel SNAT support. The tests set up independent source address translation for three nodes and start a relay in a separate network namespace. The test addresses and private keys last only for the duration of the test.
 
 ```sh
 unshare --user --map-current-user --keep-caps --net -- \
@@ -13,15 +15,15 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/nat.py bin/nagiori --relay-only
 ```
 
-最初の試験は直結、直結の遮断による中継への切り替え、直結の復旧の順に、同じTCP接続と外側UDPのカウンターを調べる。次の試験は直接探索を無効にし、鍵更新の前後とも中継だけを使うことを確認する。
+The first test starts with a direct connection, blocks the direct path to force a switch to the relay, then restores the direct path. It checks the same TCP connection and the outer UDP counters at each step. The second test disables direct discovery and checks that all traffic uses the relay both before and after rekeying.
 
-## 役割を分けて構成する
+## Configure each role
 
-以下は隔離した検証網での例。文書用の `192.0.2.1` を検証網内の中継ホストのアドレスに置き換える。中継の外部公開は前提にしていない。
+This example uses an isolated test network. Replace the documentation address `192.0.2.1` with the address of the relay host on your test network. The example assumes the relay stays private.
 
-1. [v3登録手順](auto.md)で各端末の鍵を登録し、所有者が `network.json` を確認する。端末数は2〜16、MTUは576〜1280。各端末の `endpoint` はネットワーク内で重複しない論理宛先で、IPはNATの外から到達可能である必要はない。ポートはその端末でUDPをバインドできる番号にする。外側経路の既知のMTUは内側を16バイト単位に切り上げて153バイトを足した値以上が必要になる。
-2. 管理者が信頼できる場所で中継用チケットを生成する。中継には `tickets/relay.json` だけ、各端末には自身の `tickets/<id>.ticket` だけを、別の認証・暗号化済み経路で渡す。鍵ファイルの内容をチャットやログに貼らない。LinuxとmacOSでは本人所有のディレクトリを0700、各ファイルを0600にする。Windowsでは所有者本人だけにフルコントロールを与えた、継承のないDACLが必要。
-3. 所有者が中継先と鍵更新間隔を含めて署名する。以下は初回の例。後の世代でも中継を使うときは毎回 `--relay` を指定する。中継先と鍵更新間隔は `network.json` には含まれない。
+1. Follow the [v3 enrollment guide](auto.md) to register each node's keys. The owner reviews `network.json`. Use 2–16 nodes and an MTU of 576–1,280 bytes. Each node's `endpoint` is a logical destination that must be unique within the network. Its IP address need not be reachable from outside the NAT. Choose a port the node can bind for UDP. To calculate the minimum required outer path MTU, round the inner MTU up to a multiple of 16 bytes and add 153 bytes.
+2. The administrator generates relay tickets in a trusted location. Use a separate authenticated and encrypted channel to send only `tickets/relay.json` to the relay and only the corresponding `tickets/<id>.ticket` to each node. Never paste key files into chats or logs. On Linux and macOS, use directories owned by the account running the process with mode `0700` and files with mode `0600`. On Windows, use a DACL with inheritance disabled and full control granted exclusively to the owner.
+3. The owner signs the configuration, including the relay address and rekey interval. The example below uses the first generation. Specify `--relay` again for every later generation that uses the relay. The relay address and rekey interval are separate from `network.json`.
 
 ```sh
 umask 077
@@ -33,19 +35,19 @@ bin/nagiori sign --state owner --config network.json --generation 1 \
   --relay 192.0.2.1:52200 --rekey-seconds 120 --out manifest.json
 ```
 
-中継ホストでは、管理権限のない専用アカウントで起動する。中継に所有者の秘密鍵や端末の状態は不要。
+On the relay host, start the relay under a dedicated unprivileged account. Keep the owner's private keys and node state off the relay.
 
 ```sh
 bin/nagiori relay --listen 192.0.2.1:52200 --tickets relay.json
 ```
 
-更新者が `manifest.json` から期限証明を発行し、端末へ配布する。
+The renewal authority issues a lease for `manifest.json` and distributes the resulting snapshot to the nodes.
 
 ```sh
 bin/nagiori renew --state renew --manifest manifest.json --out snapshot.json
 ```
 
-端末側の例では `admin` を状態ディレクトリにしている。初回の受理前に `review` に表示される中継先、登録内容、実際の通信権限を照合する。初回の許可範囲は端末承認の基準になる。
+This node example uses `admin` as the state directory. Before the first acceptance, check the relay address, enrollment details and effective permissions shown by `review`. The initial permissions become the baseline for local approvals.
 
 ```sh
 bin/nagiori review --state admin --snapshot snapshot.json
@@ -53,13 +55,13 @@ bin/nagiori accept --state admin --snapshot snapshot.json
 bin/nagiori up --state admin --snapshot snapshot.json --ticket admin.ticket --dry-run
 ```
 
-Linuxでは[専用TUNランチャーの例](../crates/net/README.md)に従って起動する。[Windows・macOS](desktop.md)では実接続の権限を用意し、上の最後のコマンドから `--dry-run` を外す。直接探索を許可しない端末は `--relay-only` を付ける。中継先が未署名の場合、チケットを指定しても中継モードは開始しない。
+On Linux, follow the [dedicated TUN launcher example](../crates/net/README.md). On [Windows and macOS](desktop.md), obtain the privileges required for a live connection and remove `--dry-run` from the last command. Add `--relay-only` on nodes where direct discovery is prohibited. Relay mode requires a signed relay address even if you supply a ticket.
 
-## 監視・更新・停止
+## Monitoring, rotation and shutdown
 
-- 端末の標準エラー出力で `auto-key peer=… serial=…`、`path peer=… mode=relay`、`mode=direct` を確認する。`status` と管理画面に表示される中継先は署名済み設定で、現在の接続状態は示さない。
-- 中継経由の鍵交換は直結中も必要。両端が同じ署名世代で、相互に接続を試みて初めて成功する。再起動直後など、相手の次の更新時刻まで待つ場合がある。鍵は最後に成功した交換の開始から更新間隔の3倍以内に失効する。通信断や切り替え時にはパケット損失が起こり得る。
-- チケットは暗号化されずに保存される。再発行は新しいディレクトリに行い、対象端末のチケットと対応する中継の登録をそろえて入れ替え、関連プロセスを再起動する。一覧を丸ごと差し替えた場合は全端末に再配布する。中継は起動時にのみ登録を読み込む。中継先の変更時も署名・再配布と端末の再起動が必要。
-- チケットは中継利用を認証する。端末を失効させるには[署名済み構成の変更](operations.md)も必要。中継は両端の外側アドレス、ID、時刻、通信量を把握でき、誤った候補を通知したり通信を妨げたりできる。中継がTLSを終端したり、WireGuardの復号鍵を受け取ったりする処理はない。
+- Check the node's standard error for `auto-key peer=… serial=…`, `path peer=… mode=relay` and `mode=direct`. The relay address in `status` and the management console comes from the signed configuration. Use the path messages to check the active connection.
+- Key exchange still goes through the relay while data flows directly. Both peers must use the same signed generation and attempt to connect to each other at the same time. After a restart, for example, a node may need to wait until its peer's next scheduled rekey. Keys expire within three rekey intervals of the start of the last successful exchange. Outages and path changes can cause packet loss.
+- Tickets are stored unencrypted. Generate replacements in a new directory, replace the affected node's ticket and the matching relay registration together, then restart the affected processes. If you replace the entire registry, redistribute tickets to every node. The relay reads registrations only at startup. Changing the relay address also requires signing and redistributing the configuration and restarting the nodes.
+- Tickets authenticate access to the relay. Revoking a node also requires [updating the signed configuration](operations.md). The relay can see both peers' outer addresses, IDs, timing and traffic volume. It can advertise false candidates or disrupt traffic. TLS terminates at the peers, and the relay never receives WireGuard decryption keys.
 
-時間制限と認証手順は[鍵交換用のTCP中継](rendezvous.md)と[UDPの経路選択](paths.md)を参照。
+See [TCP relay for key exchange](rendezvous.md) and [UDP path selection](paths.md) for time limits and authentication procedures.

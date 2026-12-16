@@ -1,6 +1,12 @@
-# 端末のブラウザーでアクセス権限を確認する
+# Review access in the local console
 
-端末に届いた署名済み設定を読み、構成、鍵の指紋、設定世代、期限、通信ルールを表示する。以下は使い捨てのLinuxデモ。中継を実際に起動する必要はない。
+**English** · [日本語](console.ja.md)
+
+The console reads a signed snapshot on a device. You can inspect the network map, device groups, key fingerprints, configuration generation, lease expiration and access rules. You can also preview how a rule change would affect the registered devices.
+
+## Start a disposable Linux demo
+
+Run these commands from the project root. The demo includes a relay address so you can see it in the console. You can leave the relay offline.
 
 ```sh
 umask 077
@@ -9,21 +15,29 @@ bin/nagiori demo --dir "$lab" --pq auto --relay 192.0.2.1:52200
 bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
 ```
 
-表示されたURLを同じ端末のブラウザーで開く。末尾の `#` 以降を含めたURLは起動ごとに変わる認証情報なので共有しない。トークンは表示後にアドレス欄から消し、そのタブのセッションストレージに保管する。既定では空きポートを使用し、待受は `127.0.0.1` だけに限定する。リバースプロキシやポート転送による外部公開は想定していない。終了時はCtrl+Cでサーバーを止め、タブを閉じる。使い捨てのデモ用状態には全員の鍵があるため、終了後に保護された環境で処分する。
+Open the full URL printed by the command in a browser on the same device. **Keep the URL private.** The part after `#` is a new authentication token for this session. The console removes the token from the address bar and stores it in the tab’s session storage so you can reload the page.
 
-![使い捨ての3端末構成を開いた管理画面](console.png)
+The server listens only on `127.0.0.1` and chooses an available port by default. Keep it local. Do not expose the console through port forwarding or a reverse proxy.
 
-## 送信元を広げる前に確認する
+![Network overview for the three devices in the disposable demo](console.png)
 
-1. 「端末」で `laptop` の所属グループと鍵の指紋を確認する。「署名情報」で設定世代、期限、ローカルの承認状態を確認する。接続中の経路や稼働状態は表示しない。
-2. 「アクセス制御」で先頭の `ssh-admin` を編集し、送信元を「すべて」にして下書きに保存する。先頭で一致したルールが優先される。
-3. 「変更を確認」で、`laptop` から `server` へのTCP 22番の許可が増えることを確認する。意図した変更だけなら「JSONをダウンロード」で保存できる。再編集時は再確認が必要になる。
-4. 草案には全員の公開鍵と構成が含まれる。所有者へ安全に渡し、[署名と承認の手順](auto.md)に従う。中継を継続する場合は[署名時に中継先を指定](relay.md)する。
+The original v0.4.0 binaries use [Japanese labels](console.ja.png). Build the current source to use the English console shown above.
 
-## 権限の境界
+## Preview a change to SSH access
 
-端末用の状態だけを参照する。画面には入力したスナップショットの内容を表示するので、未受理の新世代が開かれることもある。編集差分の比較元はその文書のACLであり、端末側の承認に使う `nagiori review` は別途必要。v2の鍵配布や更新もCLIで行う。
+1. Open **Devices** and select `laptop` to check its groups and key fingerprint. Open **Signatures** to check the generation, expiration time and local approval status. The console does not track live routes or connections.
+2. Open **Access control** and edit the first rule, `ssh-admin`. Set **Source** to **All devices** and select **Save to draft**. The first matching rule takes precedence.
+3. Select **Review changes**. You should see a new grant from `laptop` to `server` on TCP port 22. If the changes match your intent, select **Download JSON**. Editing the draft again requires another review.
+4. The downloaded `network.json` includes the configuration and every device’s public keys. Transfer it to the owner securely and follow the [signing and approval procedure](auto.md). To keep using a relay, [specify the relay when signing](relay.md).
 
-APIはリクエストごとに署名・世代・期限と端末の所属を検査する。確認結果は元の署名対象と編集後のルールに結び付ける。APIの操作では設定を受理、署名、配布、適用しない。管理権限のあるコードをブラウザーから実行する機能も持たない。秘密鍵やチケットの値は返さない。同じ端末の管理者、ブラウザー拡張、URLを読める利用者は信頼範囲に含まれる。
+When you finish, press Ctrl+C in the terminal and close the tab. The demo directory contains private keys for every role. Keep it protected until you securely dispose of it.
 
-`python3 -B tests/console.py bin/nagiori` で認証と書き出しを試験する。Python用PlaywrightとChromiumがある場合、`--browser` を付けて実際の編集とダウンロードも再確認できる。
+## What the console can access
+
+The console reads only the local node’s state and the snapshot you supply. That snapshot may belong to a newer generation the node has yet to accept. The preview compares your draft with the rules in that snapshot. Use `nagiori review` separately for local approval. Use the CLI for v2 key distribution and rotation.
+
+For each API request, the server checks signatures, generation, expiration and device membership. It binds each review to the signed configuration and the edited rules. The API cannot accept, sign, distribute or apply a configuration. It cannot run privileged commands or return private keys or relay tickets. Local administrators, browser extensions and anyone who can read the console URL are part of the trust boundary.
+
+## Test the console
+
+Run `python3 -B tests/console.py bin/nagiori` to check authentication and export. With Python Playwright and Chromium installed, add `--browser` to exercise the device list, access review and download in a headless browser.

@@ -229,4 +229,4 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 
 ## ライセンス
 
-[MIT License](LICENSE) © 2026 KAORU。依存ライブラリにはそれぞれのライセンスが適用される。
+[MIT License](LICENSE) © 2026 nagiori。依存ライブラリにはそれぞれのライセンスが適用される。

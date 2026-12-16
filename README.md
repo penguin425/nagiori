@@ -232,4 +232,4 @@ Open work includes automatic enrollment, multi-tenant management, path setup tri
 
 Read the [contribution guide](CONTRIBUTING.md) before opening a pull request. Report suspected vulnerabilities [privately](SECURITY.md).
 
-[MIT License](LICENSE) © 2026 KAORU. Dependencies retain their own licenses.
+[MIT License](LICENSE) © 2026 nagiori. Dependencies retain their own licenses.

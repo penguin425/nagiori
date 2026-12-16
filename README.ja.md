@@ -14,7 +14,7 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
 
-| 比較項目 | [nagiori 0.4.0・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| 比較項目 | [nagiori 0.4.1・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
 | 管理と設定配布 | 初回は手動。以降は[署名済み設定を自動取得](docs/sync.ja.md)するか手動で配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
 | アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
@@ -41,7 +41,7 @@ bin/nagiori --version
 
 旧版のコマンド名 `mesh` を `nagiori` に変更した。既存の状態ディレクトリ、鍵、署名済み設定はそのまま使える。既定の仮想インターフェース名は互換性のため `mesh0` を維持する。
 
-## 0.4.0で試せる操作
+## 0.4.1で試せる操作
 
 | 目的 | 実装と手順 |
 |---|---|
@@ -60,7 +60,7 @@ bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
 
 ![ローカル管理画面](docs/console.png)
 
-v0.4.0 の配布版には[日本語の管理画面](docs/console.ja.png)が含まれる。
+v0.4.1 の管理画面は英語表示。v0.4.0 の配布版には[日本語の管理画面](docs/console.ja.png)が含まれる。
 
 ## 端末ごとの承認を試す
 

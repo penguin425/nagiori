@@ -21,7 +21,7 @@ The server listens only on `127.0.0.1` and chooses an available port by default.
 
 ![Network overview for the three devices in the disposable demo](console.png)
 
-The original v0.4.0 binaries use [Japanese labels](console.ja.png). Build the current source to use the English console shown above.
+The v0.4.1 binaries include the English console shown above. The v0.4.0 binaries use [Japanese labels](console.ja.png).
 
 ## Preview a change to SSH access
 

@@ -2,7 +2,7 @@
 
 **English** · [日本語](auto.ja.md)
 
-In the v0.4.0 experimental release, `--pq auto` lets each pair of nodes derive and periodically rotate a WireGuard preshared key (PSK). Administrators enroll the nodes, distribute the initial configuration and renew leases. After initial acceptance, you can [fetch signed configurations automatically and receive connection requests](sync.md). Each affected node must also approve changes that expand its access.
+In the v0.4.1 experimental release, `--pq auto` lets each pair of nodes derive and periodically rotate a WireGuard preshared key (PSK). Administrators enroll the nodes, distribute the initial configuration and renew leases. After initial acceptance, you can [fetch signed configurations automatically and receive connection requests](sync.md). Each affected node must also approve changes that expand its access.
 
 **Test in an isolated environment without sensitive data.** The procedure that binds the key exchange to WireGuard is experimental and has had no external audit. See the [verification record](verification.md) for test results and limitations.
 

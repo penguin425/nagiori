@@ -8,39 +8,39 @@
 
 1. バージョンを変更する場合は、ルートの `Cargo.toml` を更新し、`cargo check` で `Cargo.lock` に反映する。両方を同じ PR に含める。
 2. PR の検査と4種類のビルドが通ったら、変更を `main` にマージする。
-3. 公開するコミットを確認し、タグを1つだけ push する。次の例はバージョンが `0.4.0` で、`v0.4.0` が未使用の場合に限る。
+3. 公開するコミットを確認し、タグを1つだけ push する。次の例はバージョンが `0.4.1` で、`v0.4.1` が未使用の場合に限る。
 
 ```sh
 git switch main
 git pull --ff-only origin main
 git log -1 --oneline
-git tag -a v0.4.0 -m "nagiori 0.4.0"
-git push origin refs/tags/v0.4.0
+git tag -a v0.4.1 -m "nagiori 0.4.1"
+git push origin refs/tags/v0.4.1
 ```
 
-- `v0.4.0` は通常のリリース、`v0.5.0-rc.1` はプレリリースになる。プレリリースは Latest に指定しない。ビルドメタデータ（`+build` など）は扱わない。
+- `v0.4.1` は通常のリリース、`v0.5.0-rc.1` はプレリリースになる。プレリリースは Latest に指定しない。ビルドメタデータ（`+build` など）は扱わない。
 - ローカルでのタグ作成、通常のブランチへの push、PR、手動実行、定期実行では公開しない。公開前に試すには Actions で **CI and release → Run workflow** を選ぶ。配布物は各実行の Artifacts から7日間取得できる。
 - タグとバージョンの不一致、検査の失敗、配布物の不足、ビルド中のタグの移動・削除を検出した場合は公開しない。タグの付け替えで既存リリースを更新する処理はない。一時的な失敗は Actions から再実行し、公開途中の下書きが残っていれば先に内容を確認する。公開済みの修正には新しいバージョンを使う。
 - 公開ジョブだけがリポジトリへの書き込み権限を持つ。`main` の保護とタグの保護は別設定なので、リリース権限を限定したい場合は GitHub の Rulesets で `v*` タグの作成・変更・削除を制限する。
 
 ## ダウンロードしたファイルを確認する
 
-同じリリースから対象のアーカイブと `nagiori-<バージョン>-SHA256SUMS.txt` を取得する。下の例では `0.4.0` を使う。
+同じリリースから対象のアーカイブと `nagiori-<バージョン>-SHA256SUMS.txt` を取得する。下の例では `0.4.1` を使う。
 
 | 環境 | アーカイブ |
 |---|---|
-| Linux x86-64（Ubuntu 24.04 でビルド） | `nagiori-0.4.0-linux-x86_64.tar.gz` |
-| Windows x64 | `nagiori-0.4.0-windows-x86_64.zip` |
-| macOS 13以降・Apple Silicon | `nagiori-0.4.0-macos-arm64.tar.gz` |
-| macOS 13以降・Intel | `nagiori-0.4.0-macos-x86_64.tar.gz` |
+| Linux x86-64（Ubuntu 24.04 でビルド） | `nagiori-0.4.1-linux-x86_64.tar.gz` |
+| Windows x64 | `nagiori-0.4.1-windows-x86_64.zip` |
+| macOS 13以降・Apple Silicon | `nagiori-0.4.1-macos-arm64.tar.gz` |
+| macOS 13以降・Intel | `nagiori-0.4.1-macos-x86_64.tar.gz` |
 
 Linux ではダウンロードしたアーカイブだけを検証できる。
 
 ```sh
-sha256sum --check --ignore-missing nagiori-0.4.0-SHA256SUMS.txt
+sha256sum --check --ignore-missing nagiori-0.4.1-SHA256SUMS.txt
 ```
 
-macOS では `shasum -a 256 nagiori-0.4.0-macos-arm64.tar.gz`、Windows の PowerShell では `Get-FileHash .\nagiori-0.4.0-windows-x86_64.zip -Algorithm SHA256` の値を一覧の該当行と照合する。違っていた場合は実行しない。
+macOS では `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`、Windows の PowerShell では `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256` の値を一覧の該当行と照合する。違っていた場合は実行しない。
 
 アーカイブには `nagiori/bin/` 以下の実行ファイルと第三者ライセンス一覧、ソース、設計書、利用手順が入る。OpenSSL は各バイナリに組み込む。Windows の Wintun DLL は別途必要。[デスクトップ版の注意点](desktop.ja.md)も確認する。SHA-256 はファイルの整合性を調べるもので、配布元の署名は付かない。
 

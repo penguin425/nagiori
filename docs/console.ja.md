@@ -15,7 +15,7 @@ bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
 
 ![使い捨ての3端末構成を開いた管理画面](console.png)
 
-以下は英語表示に対応した手順。v0.4.0 の配布版は[日本語の画面](console.ja.png)を参照する。
+以下は v0.4.1 の英語表示に対応した手順。v0.4.0 の配布版は[日本語の画面](console.ja.png)を参照する。
 
 ## 送信元を広げる前に確認する
 

@@ -23,6 +23,12 @@ nagiori の v3 では、管理者が署名した設定でも、**新たな通信
 
 [TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
 
+## 次期設計と不足機能
+
+[基本設計書 Rev. 0.5 の第26〜27章](docs/nagiori-design.md#gap-list)に、v0.4.0 で未実装または検証が必要な12項目と、それぞれの完了条件をまとめた。第28〜33章に構成、接続手順と受入試験を記載した。
+
+まず、端末から管理APIへ接続して署名済み設定と接続要求を受け取る。両端がNAT配下でも直結できる環境で、中継サーバーを起動せずに鍵を更新できることを目指す。Cloudflare Workers＋D1と自前の管理サーバーで同じAPIを使う計画で、現在の手動配布も残す。
+
 ## Linuxでソースから始める
 
 Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。Linux x86-64版の実行には、OpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。以下の手順で、実行ファイルをこのリポジトリの `bin/` に配置できる。
@@ -205,7 +211,7 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 
 ## 実装の範囲
 
-- 基本設計書 Rev. 0.4 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
+- 基本設計書 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
 - 第19〜21章の実装は [TLSの相互認証](src/auto/tls.rs)、[鍵の更新と期限管理](src/auto/rotate.rs)、[アクセス差分](crates/policy/src/impact.rs)、[端末の承認](src/review.rs) を参照。
 - [検証結果と基本設計書への対応](docs/verification.md)
 - [信頼の前提、期限、失効、運用上の制約](docs/operations.md)

@@ -1,0 +1,16 @@
+name = "nagiori-control"
+main = "src/worker.js"
+compatibility_date = "2026-02-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+NETWORK_ID = "lab"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nagiori-control"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[triggers]
+crons = ["0 * * * *"]

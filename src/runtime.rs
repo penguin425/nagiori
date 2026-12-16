@@ -2,6 +2,7 @@
 //! On Linux, TUN fd 0 and 1 belong to a separate provisioner.
 use crate::auto::Rotator;
 use crate::store::{self, Role, Store};
+use crate::sync::{Consumer, Feed};
 use anyhow::{ensure, Context, Result};
 use nagiori_policy::Network;
 use nagiori_wire::{Engine, Output};
@@ -177,6 +178,7 @@ fn access(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn up(
     state: &Path,
     snapshot: &Path,
@@ -185,10 +187,30 @@ pub fn up(
     dry: bool,
     ticket: Option<&Path>,
     relay_only: bool,
+    sync_config: Option<&Path>,
 ) -> Result<()> {
     let mut store = Store::open(state)?;
     ensure!(store.data.role == Role::Node, "expected node state");
-    let raw = store::read_bytes(snapshot)?;
+    // Refresh before activation. Never contact the network for a dry run.
+    let feed = if let Some(config) = sync_config.filter(|_| !dry) {
+        #[cfg(target_os = "linux")]
+        check_privileges()?;
+        Some(Feed::start(&mut store, config, snapshot, Consumer::Vpn)?)
+    } else {
+        None
+    };
+    let raw = if feed.is_some() {
+        store::document(
+            &store
+                .data
+                .accepted
+                .as_ref()
+                .context("missing checkpoint")?
+                .snapshot,
+        )?
+    } else {
+        store::read_bytes(snapshot)?
+    };
     let (a, net) = store.validate(serde_json::from_slice(&raw)?)?;
     let relay = signed_relay(&store, &a.snapshot.manifest.payload)?;
     // A real activation records signed removals even when there is no
@@ -266,6 +288,7 @@ pub fn up(
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let device = crate::desktop::Device::open(&net, local, iface, relay)?;
     let mut active = Active {
+        feed,
         auto,
         listener,
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -300,6 +323,7 @@ fn check_privileges() -> Result<()> {
 }
 
 struct Active {
+    feed: Option<Feed>,
     auto: Option<Rotator>,
     listener: Option<TcpListener>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -312,6 +336,15 @@ struct Active {
 
 impl Active {
     fn refresh(&mut self, store: &mut Store, path: &Path, _iface: &str) -> Result<()> {
+        if let Some(feed) = &self.feed {
+            if let Some(event) = feed.next()? {
+                return event.apply(store, path, false, Consumer::Vpn, |store, accepted, net| {
+                    let bytes = store::document(&accepted.snapshot)?;
+                    self.apply(store, accepted, net, bytes, _iface)
+                });
+            }
+            return Ok(());
+        }
         let Ok(bytes) = store::read_bytes(path) else {
             return Ok(());
         };
@@ -330,6 +363,17 @@ impl Active {
                 return Ok(());
             }
         };
+        self.apply(store, accepted, net, bytes, _iface)
+    }
+
+    fn apply(
+        &mut self,
+        store: &mut Store,
+        accepted: store::Accepted,
+        net: Network,
+        bytes: Vec<u8>,
+        _iface: &str,
+    ) -> Result<()> {
         let current = &store
             .data
             .accepted

@@ -1,0 +1,30 @@
+name: Notification sync
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  notifications:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test the Worker with in-memory SQLite
+        run: node control/test/worker.test.js
+      - name: Build and test the sync client
+        run: |
+          cargo build --locked --features openssl/vendored
+          cargo test --locked --features openssl/vendored --bin nagiori sync::
+      - name: Test HTTPS and WebSocket delivery on loopback
+        run: python3 -B -u tests/notification_sync.py target/debug/nagiori

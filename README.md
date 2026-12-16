@@ -14,7 +14,7 @@ nagiori の v3 では、管理者が署名した設定でも、**新たな通信
 
 | 比較項目 | [nagiori 0.4.0・v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
-| 管理と設定配布 | 自前で署名し、設定ファイルを手動配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
+| 管理と設定配布 | 初回は手動。以降は[署名済み設定を自動取得](docs/sync.md)するか手動で配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
 | アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
 | 直結できない場合 | [自前の中継](docs/relay.md)を使用。TCP と UDP の両方が必要 | [Peer Relay または DERP](https://tailscale.com/docs/reference/connection-types) で中継 | [Relay Service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) で中継 |
 | 量子耐性鍵交換 | P-384 ＋ ML-KEM-1024 が必須 | [両端が v1.106 以降](https://tailscale.com/docs/concepts/post-quantum-cryptography)で X25519 ＋ ML-KEM-768 を自動使用 | [実験機能](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23)で X25519 ＋ ML-KEM-1024 を選択可能 |
@@ -74,7 +74,13 @@ python3 -B tests/approval_demo.py bin/nagiori
 | [v2 `--pq required`](docs/post-quantum.md) | ML-KEM-768の手動配布。Ed25519とML-DSA-65で設定に署名 | なし |
 | v1 `--pq disabled`（省略時） | 従来のWireGuardとEd25519 | なし |
 
-v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。全方式で署名済みファイルは手動配布する。
+v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。v1・v2は引き続き手動で配布する。v3も初回は手動で配布する。
+
+### NAT配下で設定と接続要求を受け取る
+
+登録済みのv3端末から、Cloudflare Workers と D1 で運用する管理APIに相互TLSで接続できる。既定は定期取得で、Durable Objects は不要。WebSocketの即時通知を追加しても、切断中は定期取得が続く。接続要求は署名と両端のACLを確認して表示する。要求を受けただけでポートを開けたり、権限を追加したりすることはない。
+
+[設定と試験の手順](docs/sync.md)では、VPNを起動せずに試せる `sync` と、起動中に更新を反映する `up --sync-config` を紹介する。VPNのデータ経路には引き続き固定接続か[中継モード](docs/relay.md)を使う。
 
 ## 3台での実通信試験
 
@@ -168,7 +174,7 @@ unshare --user --map-current-user --keep-caps --net -- \
 
 以下はv1専用。v3では [自動鍵交換と端末承認の手順](docs/auto.md)、v2では [量子耐性モードの手順](docs/post-quantum.md) に従う。
 
-この版は署名済みファイルを手動で配布する。下の例で同じ変数名を用いた公開鍵は、各実行場所に別経路で照合した値を渡す。各 `--state` の親は信頼できるローカルディレクトリとし、新規作成時の状態ディレクトリは存在しないこと。初期化で表示する値は32バイトの公開鍵を16進表記したもの。
+v1は署名済みファイルを手動で配布する。下の例で同じ変数名を用いた公開鍵は、各実行場所に別経路で照合した値を渡す。各 `--state` の親は信頼できるローカルディレクトリとし、新規作成時の状態ディレクトリは存在しないこと。初期化で表示する値は32バイトの公開鍵を16進表記したもの。
 
 1. 所有者はオフラインの端末で初期化する。
 
@@ -215,7 +221,7 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 - 署名と鍵管理は [nagiori-trust](crates/trust/src/lib.rs) と [ローカル状態](src/store.rs)、通信は [nagiori-wire](crates/wire/src/lib.rs) と [イベントループ](src/runtime.rs) が担当する。
 - [nagiori-policy](crates/policy/src/lib.rs) が新規フローのACLを評価し、[nagiori-packet](crates/packet/src/lib.rs) が両方向のフローを管理する。[nagiori-net](crates/net/src/lib.rs) はOS側を検査する。
 
-自動登録、mTLS配布API、SQLite、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、経路MTU自動探索、管理画面からの署名・配布は未実装。外部監査と性能測定も未実施。
+自動登録、複数組織を扱う管理サービス、接続要求による自動経路確立、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、経路MTU自動探索、管理画面からの署名・配布は未実装。外部監査と性能測定も未実施。
 
 ## ライセンス
 

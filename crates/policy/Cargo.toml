@@ -1,0 +1,16 @@
+[package]
+name = "nagiori-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ed25519-dalek = "2.2"
+hex = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+x25519-dalek = "2"
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,36 @@
+{
+  "cidr": "10.250.0.0/24",
+  "mtu": 1380,
+  "nodes": [
+    {
+      "id": "admin",
+      "ip": "10.250.0.2",
+      "groups": ["trusted"],
+      "public_key": "a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209",
+      "endpoint": "127.0.0.1:51101"
+    },
+    {
+      "id": "laptop",
+      "ip": "10.250.0.3",
+      "groups": ["users"],
+      "public_key": "ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59",
+      "endpoint": "127.0.0.1:51102"
+    },
+    {
+      "id": "server",
+      "ip": "10.250.0.5",
+      "groups": ["servers"],
+      "public_key": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "endpoint": "127.0.0.1:51103"
+    }
+  ],
+  "policy": {
+    "default": "deny",
+    "evaluation": "first-match",
+    "rules": [
+      {"id":"ssh-admin","action":"allow","src":"group:trusted","dst":"group:servers","protocol":"tcp","port":22},
+      {"id":"ssh-deny","action":"deny","src":"*","dst":"group:servers","protocol":"tcp","port":22},
+      {"id":"web","action":"allow","src":"*","dst":"group:servers","protocol":"tcp","port":443}
+    ]
+  }
+}

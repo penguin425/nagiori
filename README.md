@@ -1,1 +1,207 @@
 # nagiori
+
+nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメッシュVPNです。v3 では量子耐性のある方式を組み合わせて通信鍵を自動更新します。NAT 配下では端末間の直接接続を試し、到達できない場合は自分で運用するサーバーが暗号化済みの通信を中継します。
+
+[基本設計書](docs/nagiori-design.md) · [設計書PDF](docs/nagiori-design.pdf) · [管理画面](docs/console.md) · [検証結果](docs/verification.md)
+
+管理者が署名したアクセス規則でも、各端末が受け入れた範囲を超える変更は、端末側の承認があるまで適用を止める。たとえば、グループへの追加だけで新たにSSHが通るようになる場合、送信元と接続先の両端がその差分を確認できる。権限の取り消しは追加承認なしで適用する。
+
+**隔離環境向けの検証版。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていない。実際の業務ネットワークや機密データには使用しない。Linux x86-64版はOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` を使用する。
+
+Windows x64、macOS 13以降のApple Silicon・Intel向けにはクロスビルドしたCLIを用意した。実機接続と経路復元は未検証。デスクトップ版の準備と権限は[専用の手順](docs/desktop.md)を参照する。
+
+## Linuxでソースから始める
+
+Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順で、実行ファイルをこのリポジトリの `bin/` に配置できる。
+
+```sh
+git clone https://github.com/penguin425/nagiori.git
+cd nagiori
+cargo build --release --locked
+install -Dm755 target/release/nagiori bin/nagiori
+bin/nagiori --version
+```
+
+旧版のコマンド名 `mesh` を `nagiori` に変更した。既存の状態ディレクトリ、鍵、署名済み設定はそのまま使える。既定の仮想インターフェース名は互換性のため `mesh0` を維持する。
+
+## 0.4.0で試せる操作
+
+| 目的 | 実装と手順 |
+|---|---|
+| NAT配下の端末をつなぐ | [中継の準備とLinux試験](docs/relay.md)を参照。v3の2〜16台、IPv4、MTU 1280以下。外向きのTCPとUDPが必要 |
+| 直結が途切れたときに通信を続ける | 直結を2秒ごとに確認し、最後の応答から6秒で中継へ戻す。直接探索を止めるには `--relay-only` を指定 |
+| 署名済み設定から権限変更を調べる | [管理画面](docs/console.md)で構成・鍵の指紋を確認し、ルール変更後の許可・拒否の差分を確認して草案を保存 |
+| 別のOSで接続を試す | [WindowsはWintun、macOSはutun](docs/desktop.md)を使用。Windowsの署名済みDLLは別途用意する |
+
+Linuxでは次のコマンドで管理画面を試せる。表示されたURLは認証情報を含むため、自分の端末だけで開く。試験後はCtrl+Cで終了する。中継の起動やTUNの準備は不要。
+
+```sh
+lab="$(mktemp -d)/lab"
+bin/nagiori demo --dir "$lab" --pq auto --relay 192.0.2.1:52200
+bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
+```
+
+![ローカル管理画面](docs/console.png)
+
+## 端末ごとの承認を試す
+
+`nagiori` ディレクトリで実行する。Python 3とビルド済みのCLIだけを使う。TUN、外部アカウント、ネットワーク接続、管理権限は不要。実行後にデモ用の鍵と構成を削除する。
+
+```bash
+python3 -B tests/approval_demo.py bin/nagiori
+```
+
+デモでは3台分の鍵と署名済みの設定を作成し、グループ変更によるTCP 22番の許可、両端での拒否、個別承認、権限の取り消しを順番に確認する。実際に通信する場合は次の試験を使う。
+
+| 登録時の選択 | 鍵と設定署名 | 端末での権限拡大の承認 |
+|---|---|---|
+| [v3 `--pq auto`](docs/auto.md) | 端末ごとにEd25519とML-DSA-87で相互認証。P-384とML-KEM-1024でペア鍵を自動更新。設定も両方式で署名 | 初回受理が基準。以後は新しい通信許可に限り必要 |
+| [v2 `--pq required`](docs/post-quantum.md) | ML-KEM-768の手動配布。Ed25519とML-DSA-65で設定に署名 | なし |
+| v1 `--pq disabled`（省略時） | 従来のWireGuardとEd25519 | なし |
+
+v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。全方式で署名済みファイルは手動配布する。
+
+## 3台での実通信試験
+
+Linux x86-64での検証手順。配布版には `bin/nagiori` を同梱。ソースから作る場合は後述のビルド後、`bin/nagiori` を `target/release/nagiori` に読み替える。
+
+必要なものは Python 3.12以上、iproute2、util-linux（unshare、setpriv）、/dev/net/tun、非特権ユーザー名前空間とネットワーク名前空間を利用できるLinux。通常ユーザーで実行する。
+
+```bash
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py --auto --outage bin/nagiori
+```
+
+この試験は鍵の更新間隔を5秒に短縮し、TCP接続を維持したまま全ペアで更新する。次に1組だけ鍵交換用TCPを遮断し、その組が鍵の期限切れで停止し、解除後に自動で再接続することを確認する。遮断中も他のペアは動作する。
+
+別の試験では、署名済みの許可拡大を受け取った2台のエンジンが停止する。両端の承認を模擬して再起動し、TCP 22番の疎通を確認する。
+
+```bash
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py --guard bin/nagiori
+```
+
+v2を再試験する場合は `--auto --outage` を `--pq` に変更し、v1はオプションを外す。下表は権限の取り消しを含む通常の試験を示す。
+
+試験用に新しいネットワーク名前空間、仮想ブリッジ、veth、非永続TUNを作成する。3つの通信エンジンは管理権限を落とした状態で起動する。実際のTCP・UDPソケットを使ってデータを照合する。22番と443番はテスト用のTCPリスナーで、SSHやHTTPSの認証処理は行わない。
+
+| 送信元 | 宛先 | 初期状態 | 設定の変更後 |
+|---|---|---|---|
+| admin | server TCP 22 | 許可 | 第2世代で既存接続・新規接続とも遮断 |
+| laptop | server TCP 22 | 拒否 | 拒否のまま |
+| laptop | server TCP 443 | 許可 | 第2世代でも再接続可能 |
+| server | laptop TCP 443 | 拒否 | 逆向きの新規接続は未許可 |
+| laptop | server UDP 5300 | v3は許可、v1・v2は拒否 | 全方式で許可。戻り通信を検査 |
+
+最後の世代は試験のため有効期間をv3で15秒、v1・v2で8秒に設定している。期限切れによる停止は正常な動作。最後に `PASS   all TUN interfaces removed, original IPv4 routes restored` が表示され、試験全体が終了コード0で完了することを確認する。
+
+環境がユーザー名前空間を禁止している場合でも、次の鍵生成、署名検証、ACL評価、RustテストはTUNなしで利用できる。
+
+## OS設定を変更せずポリシーを試す
+
+```bash
+lab="$(mktemp -d)/lab"
+bin/nagiori demo --pq auto --dir "$lab"
+bin/nagiori status --state "$lab/admin"
+bin/nagiori eval --config "$lab/network.json" --from admin --to server --port 22
+bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 443
+bin/nagiori eval --config "$lab/network.json" --from laptop --to server --port 22
+```
+
+最後の行は意図的に拒否され、終了コード1を返す。`eval` は指定した草案を評価する。署名の受理と有効化には使わない。 `demo` は毎回別の鍵を生成し、3端末と所有者・更新者の秘密鍵を同じ一時領域に作る。ディレクトリは使い捨てとし、共有しない。デモ終了後も手動作成した領域は残る。
+
+次の操作はLinuxの経路とインターフェースを読み取り、競合がなければ変更計画のJSONを出力する。非標準のポリシールーティングやVRF、重複する経路、既知のMTU超過、Netlinkを読めない環境では中止する。
+
+```bash
+bin/nagiori up --dry-run --state "$lab/admin" --snapshot "$lab/snapshot.json"
+```
+
+## ビルドと再試験
+
+Rustの新しいstable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダー（Debianではlibssl-dev）が必要。検証時は rustc 1.100.1、Debian 13、x86-64 を使用した。初回のCargo依存取得にはネットワーク接続が必要。
+
+```bash
+cargo build --release --locked
+cargo test --workspace --locked
+cargo test --locked --bin nagiori -- --ignored
+python3 -B tests/console.py target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/nat.py target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/nat.py target/release/nagiori --relay-only
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 -B tests/approval_demo.py target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py --guard target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py --auto --outage target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py --pq target/release/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/netns.py target/release/nagiori
+```
+
+互換モードに限り、外部のwireguard-goを利用する任意の相互接続試験もある。テスト用の使い捨て端末で実行する。独立したマウント名前空間を作ってから、その中だけで制御ソケット用の一時的な /run を用意する。WireGuard側でのMTU設定のため、wireguard-goプロセスに限り試験用名前空間のNET_ADMINを保持する。
+
+```bash
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/interop.py "$(command -v wireguard-go)" target/release/nagiori
+```
+
+## 互換モードで個別の鍵を作る
+
+以下はv1専用。v3では [自動鍵交換と端末承認の手順](docs/auto.md)、v2では [量子耐性モードの手順](docs/post-quantum.md) に従う。
+
+この版は署名済みファイルを手動で配布する。下の例で同じ変数名を用いた公開鍵は、各実行場所に別経路で照合した値を渡す。各 `--state` の親は信頼できるローカルディレクトリとし、新規作成時の状態ディレクトリは存在しないこと。初期化で表示する値は32バイトの公開鍵を16進表記したもの。
+
+1. 所有者はオフラインの端末で初期化する。
+
+   ```bash
+   owner_pub=$(bin/nagiori init --state owner --role owner --network office)
+   ```
+
+2. 独立した更新端末と各参加端末で所有者の公開鍵を固定する。端末IDは admin、laptop、server など端末ごとに変える。
+
+   ```bash
+   renew_pub=$(bin/nagiori init --state renew --role renew --network office --owner-key "$owner_pub")
+   bin/nagiori init --state admin --role node --network office --owner-key "$owner_pub" --node admin
+   ```
+
+3. 所有者は [設定例](crates/policy/examples/network.json) を network.json にコピーする。全端末の public_key を各端末で照合した値に置き換え、外側の endpoint、仮想IP、グループ、ACLを確認する。例の鍵はテスト用のため、そのままの署名を拒否する。設定の詳細は [運用と制約](docs/operations.md) を参照。
+
+   ```bash
+   bin/nagiori sign --state owner --config network.json --generation 1 \
+     --renew-key "$renew_pub" --out manifest.json
+   ```
+
+4. 更新者は受け取った manifest.json の署名を検証し、期限証明を添えて配布する。更新者はネットワークID・所有者署名・最高世代を確認し、受理済みの世代より古い構成には発行しない。
+
+   ```bash
+   bin/nagiori renew --state renew --manifest manifest.json --out snapshot.json
+   ```
+
+5. 各端末は snapshot.json を検証して保存する。自端末が除外された正規の新世代も、古い許可に戻らないよう記録する。
+
+   ```bash
+   bin/nagiori accept --state admin --snapshot snapshot.json
+   bin/nagiori up --dry-run --state admin --snapshot snapshot.json
+   ```
+
+Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準入出力で受け取り、フォアグラウンドで動く。手動で起動する場合は [隔離環境のTUNランチャー](crates/net/README.md) を参照。終了はSIGTERMまたはCtrl+C。通常のホストで自動的にネットワークを設定する常駐サービスは含まない。
+
+## 実装の範囲
+
+- 基本設計書 Rev. 0.4 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
+- 第19〜21章の実装は [TLSの相互認証](src/auto/tls.rs)、[鍵の更新と期限管理](src/auto/rotate.rs)、[アクセス差分](crates/policy/src/impact.rs)、[端末の承認](src/review.rs) を参照。
+- [検証結果と基本設計書への対応](docs/verification.md)
+- [信頼の前提、期限、失効、運用上の制約](docs/operations.md)
+- [ペア鍵の生成と照合](src/pq.rs) と [ML-DSAの署名処理](crates/trust/src/pq.rs) は基本設計書の第16〜18章に対応する。
+- 署名と鍵管理は [nagiori-trust](crates/trust/src/lib.rs) と [ローカル状態](src/store.rs)、通信は [nagiori-wire](crates/wire/src/lib.rs) と [イベントループ](src/runtime.rs) が担当する。
+- [nagiori-policy](crates/policy/src/lib.rs) が新規フローのACLを評価し、[nagiori-packet](crates/packet/src/lib.rs) が両方向のフローを管理する。[nagiori-net](crates/net/src/lib.rs) はOS側を検査する。
+
+自動登録、mTLS配布API、SQLite、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、経路MTU自動探索、管理画面からの署名・配布は未実装。外部監査と性能測定も未実施。
+
+## ライセンス
+
+[MIT License](LICENSE) © 2026 KAORU。依存ライブラリにはそれぞれのライセンスが適用される。

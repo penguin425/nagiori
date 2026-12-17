@@ -4,6 +4,13 @@
 
 Tests ran on December 16, 2026 (Japan time), on Debian 13 x86-64 with Linux 6.18.64, Rust 1.100.1 and OpenSSL 3.5.7. The [README](../README.md) lists the commands. These results cover a single host and offer no guarantee of performance or security over the internet.
 
+## How this record relates to v0.4.1
+
+Design Rev. 0.5 compares v0.4.1 with the goals for [management and configuration](nagiori-design.md#gap-list) and [connectivity](nagiori-design.md#connection-gaps). The prototype has yet to pass any of the [T11–T20 acceptance tests](nagiori-design.md#acceptance-tests) in full.
+
+- **T12–T13** have partial coverage. The [local sync tests](sync.md) use in-memory SQLite and a loopback HTTPS server to check signed updates, requests and reconnects. These tests do not exercise a live Cloudflare deployment.
+- **T14–T15** require a relay-free path. The NAT tests below use a relay for TCP key exchange and rotation even when UDP data flows directly between peers.
+
 ## Compatibility after the rename
 
 The compatibility tests used version 0.4.0 of both the former `mesh` command and `nagiori`. Both binaries accepted the state and signed configuration that `mesh` generated for three nodes in fixed-endpoint v1, v2 and v3 networks and in a v3 network with a relay. The v3 `review` output also matched.
@@ -82,8 +89,8 @@ The v0.2.0 node-count tests used three-character node IDs, one group per node an
 | T09 | Rejected unsigned changes, a different owner, mismatched keys and overly permissive key file modes. | Test invitation reuse and API permissions by role. |
 | T10 | Checked limits on configurations, nodes, rules and flows. | Test memory limits under real load and limits on concurrent enrollment. |
 
-## Next steps identified for 0.4.0
+## Follow-up work identified during the 0.4.0 tests
 
 1. Have the Linux helper independently verify signatures and permissions. Test file descriptor handoff across privilege boundaries and restoration after abnormal termination.
-2. Implement a distribution server separate from the signing service. Test enrollment approval, mTLS, short-lived invitations and revocation delivery.
+2. Separate distribution from signing and test enrollment approval, mTLS, short-lived invitations and revocation delivery. The [sync service](sync.md) now distributes signed snapshots over mTLS after manual enrollment.
 3. Test NAT traversal across multiple physical links, recovery from relay outages, desktop connections and route restoration on physical machines, and comparative performance. Production use is outside the intended scope until an independent audit takes place.

@@ -27,6 +27,12 @@ nagiori の v3 では、管理者が署名した設定でも、**新たな通信
 
 [TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
 
+## 中継サーバーが必要な場面
+
+v0.4.1 では、手動で登録した v3 端末が外向きの HTTPS 接続で[署名済み設定と接続要求を取得](docs/sync.ja.md)できます。接続要求は相手への通知に限られます。[中継モード](docs/relay.ja.md)では、NAT 配下の端末同士が暗号化したデータを UDP で直接送受信できても、初回の鍵交換とその後の鍵更新には毎回 TCP 中継が必要です。
+
+基本設計書 Rev. 0.5 では、[管理と設定配布（G01〜G06）](docs/nagiori-design.ja.md#gap-list)と[接続と中継（G07〜G12）](docs/nagiori-design.ja.md#connection-gaps)の残課題を整理しました。第28〜32章に次期設計案を示し、[受入試験（T11〜T20）](docs/nagiori-design.ja.md#acceptance-tests)に中継なしでの直結と鍵更新を含めています。
+
 ## Linuxでソースから始める
 
 Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順でビルドした場合、実行時にOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。GitHub Releases の配布版と同様に OpenSSL を組み込む場合は、Perl と make を用意し、`cargo build` に `--features vendored-openssl` を追加する。
@@ -217,7 +223,7 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 
 ## 実装の範囲
 
-- 基本設計書 Rev. 0.4 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
+- 基本設計書 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
 - 第19〜21章の実装は [TLSの相互認証](src/auto/tls.rs)、[鍵の更新と期限管理](src/auto/rotate.rs)、[アクセス差分](crates/policy/src/impact.rs)、[端末の承認](src/review.rs) を参照。
 - [検証結果と基本設計書への対応](docs/verification.ja.md)
 - [信頼の前提、期限、失効、運用上の制約](docs/operations.ja.md)

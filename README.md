@@ -25,6 +25,12 @@ This comparison reflects public documentation and source code as of December 16,
 
 [TailRemote](https://github.com/LewisOrton/tailremote) provides browser-based remote desktop access over an existing LAN or VPN.
 
+## What still needs a relay?
+
+In v0.4.1, manually enrolled v3 nodes can [fetch signed updates and connection requests](docs/sync.md) over outbound HTTPS. A request only notifies the recipient. In [relay mode](docs/relay.md), peers behind NAT can send encrypted data directly over UDP, but they still use the TCP relay for initial key exchange and every key rotation.
+
+Design Rev. 0.5 lists the remaining work on [management and configuration (G01–G06)](docs/nagiori-design.md#gap-list) and [connectivity (G07–G12)](docs/nagiori-design.md#connection-gaps). Chapters 28–32 describe the proposed design. The [acceptance tests (T11–T20)](docs/nagiori-design.md#acceptance-tests) include establishing a direct path and rotating keys without a relay.
+
 ## Get started on Linux
 
 Download and unpack a [release](https://github.com/penguin425/nagiori/releases) or build from source. Run the examples from the `nagiori` directory.

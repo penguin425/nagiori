@@ -399,3 +399,55 @@ test("only edge certificate data can set the WebSocket identity and deadline", a
     "X-Session-Deadline": String(Date.parse(certNotAfter)),
   }]);
 });
+
+test("the first matching signed ACL rule controls admission, with default deny", async t => {
+  const { publish, send, sql } = setup(t);
+  const deny = { id: "deny", action: "deny", src: "group:admin", dst: "*", protocol: "tcp", port: 22 };
+  const allow = { id: "allow", action: "allow", src: "*", dst: "group:server", protocol: "any" };
+  const policy = rules => fixture(2, ["admin", "server"], rules);
+  for (const rule of [{ ...deny, port: null }, { ...deny, dst: "group:absent" },
+    { ...deny, action: "unknown" }, { ...deny, protocol: "any" }]) {
+    assert.equal((await publish(policy([rule, allow]).document)).status, 400);
+  }
+  const { document, item } = policy([deny, allow]);
+  assert.equal((await publish(document)).status, 204);
+  assert.equal((await send(item)).status, 403);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM verified_notices").get().n, 0);
+  assert.equal((await send(signNotice({ ...item, protocol: "udp" }))).status, 204);
+  const next = fixture(3, ["admin", "server"], [{ ...deny, action: "allow" }]);
+  assert.equal((await publish(next.document)).status, 204);
+  assert.equal((await send(signNotice({ ...next.item, port: 443 }))).status, 403);
+  assert.equal((await send(next.item)).status, 204);
+});
+
+test("concurrent admissions respect recipient and network-wide sender limits", async t => {
+  const { publish, call, send, sql } = setup(t);
+  const others = ["d", "e", "f", "1"];
+  for (const id of others) {
+    sql.prepare("INSERT INTO clients(fingerprint,role,node_id) VALUES (?,'node',?)").run(id.repeat(64), id);
+  }
+  const { document, item } = fixture(2, ["admin", "server", ...others]);
+  assert.equal((await publish(document)).status, 204);
+  const requests = [];
+  for (const [index, recipient] of ["server", ...others].entries()) {
+    for (let i = 0; i < 4; i++) {
+      const id = (4 * index + i).toString(16).padStart(32, "0");
+      requests.push(send(signNotice({ ...item, recipient, id })));
+    }
+  }
+  const result = await Promise.all(requests);
+  assert.equal(result.filter(r => r.status === 204).length, 16);
+  assert.equal(result.filter(r => r.status === 429).length, 4);
+  const initial = (await (await call(server, "sync")).json()).requests.length;
+  const incoming = [];
+  for (const sender of others) {
+    for (let i = 0; i < 4; i++) {
+      const notice = signNotice({ ...item, sender, id: String(i).repeat(32) });
+      incoming.push(call(sender.repeat(64), "requests", JSON.stringify(notice)));
+    }
+  }
+  const received = await Promise.all(incoming);
+  assert.equal(received.filter(r => r.status === 204).length, 16 - initial);
+  assert.equal(received.filter(r => r.status === 429).length, initial);
+  assert.equal((await (await call(server, "sync")).json()).requests.length, 16);
+});

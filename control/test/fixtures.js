@@ -39,16 +39,21 @@ export function signNotice(n) {
     n.id, n.issued, n.expires]) };
 }
 
-export function fixture(generation = 2, ids = ["admin", "server"]) {
+export function fixture(generation = 2, ids = ["admin", "server"], rules = [
+  { id: "test", action: "allow", src: "*", dst: "*", protocol: "any" },
+]) {
   const issued = Math.floor(Date.now() / 1000) - 60, expires = issued + 3600;
   const common = { version: 3, network: "lab", generation, issued, expires };
   const renew_pub = hex(renew.ed.publicKey), renew_pq = hex(renew.pq.publicKey);
   const payload = JSON.stringify({
     suite: "mesh-vpn/v3/tls13-secp384r1mlkem1024-ed25519-mldsa87",
-    network: { nodes: ids.map(id => {
-      const n = node(id);
-      return { id, auth_key: hex(n.ed.publicKey) + hex(n.pq.publicKey) };
-    }) },
+    network: {
+      nodes: ids.map(id => {
+        const n = node(id);
+        return { id, groups: [id], auth_key: hex(n.ed.publicKey) + hex(n.pq.publicKey) };
+      }),
+      policy: { default: "deny", evaluation: "first-match", rules },
+    },
   });
   const message = ["mesh-vpn/manifest/ed25519+ml-dsa-87", 3, "lab",
     generation, issued, expires, renew_pub, renew_pq, payload];

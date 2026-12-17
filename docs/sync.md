@@ -174,7 +174,7 @@ A session can send hints until certificate expiry or five minutes after the WebS
 
 ### Connection request checks
 
-Nodes submit requests with `POST /v1/requests`. The Worker verifies the Ed25519 and ML-DSA-87 signatures against the sender's `auth_key` in the signed configuration before queueing. The recipient independently verifies both signatures. Both endpoints enforce the ACL. Each signature covers the network, generation, manifest hash, sender, recipient, protocol, port, random request ID, issue time and expiration time.
+Nodes submit requests with `POST /v1/requests`. The Worker verifies the Ed25519 and ML-DSA-87 signatures against the sender's `auth_key` in the signed configuration before queueing. The recipient independently verifies both signatures. The Worker and both endpoints enforce the signed ACL. Before allocating queue space, the Worker applies the first matching rule for the sender, recipient, protocol and port. It denies requests without a matching allow rule. Each signature covers the network, generation, manifest hash, sender, recipient, protocol, port, random request ID, issue time and expiration time.
 
 A request lasts at most 180 seconds. The sender bounds it by its lease and the recipient rejects requests extending past its own accepted lease. Recipients ignore expired, duplicate and tampered requests. Before displaying a request they record it in both `notifications.dat` and `notifications-backup.dat`. They merge unexpired entries from both files, including a single existing history after an upgrade. Neither copy protects against a full rollback.
 

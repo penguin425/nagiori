@@ -67,6 +67,41 @@ const epoch = n => Number.isSafeInteger(n) && n >= 0;
 const day = 86400;
 const nodeId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(id);
 
+// Mirror the v3 rule shape and first-match decision in crates/policy.
+// A malformed deny rule must never be skipped in favor of a later allow.
+function validatePolicy({ nodes, policy }) {
+  fields(policy, ["default", "evaluation", "rules"]);
+  check(policy.default === "deny" && policy.evaluation === "first-match");
+  check(Array.isArray(policy.rules) && policy.rules.length <= 1024);
+  const selectors = new Set(["*"]);
+  for (const { groups } of nodes) {
+    check(Array.isArray(groups) && groups.length <= 64 && groups.every(nodeId)
+      && new Set(groups).size === groups.length);
+    for (const group of groups) selectors.add("group:" + group);
+  }
+  const ids = new Set();
+  for (const rule of policy.rules) {
+    const keys = ["id", "action", "src", "dst", "protocol"];
+    if (rule?.protocol !== "any") keys.push("port");
+    fields(rule, keys);
+    check(nodeId(rule.id) && !ids.has(rule.id));
+    ids.add(rule.id);
+    check(rule.action === "allow" || rule.action === "deny");
+    check(selectors.has(rule.src) && selectors.has(rule.dst));
+    check(rule.protocol === "any" || ((rule.protocol === "tcp" || rule.protocol === "udp")
+      && Number.isInteger(rule.port) && rule.port >= 1 && rule.port <= 65535));
+  }
+}
+
+function permits(policy, sender, recipient, request) {
+  const matches = (selector, node) => selector === "*"
+    || (selector.startsWith("group:") && node.groups.includes(selector.slice(6)));
+  const rule = policy.rules.find(r => (r.protocol === "any"
+    || (r.protocol === request.protocol && r.port === request.port))
+    && matches(r.src, sender) && matches(r.dst, recipient));
+  return rule?.action === "allow";
+}
+
 function bytes(hexadecimal) {
   // Every caller validates the exact length and lowercase hexadecimal first.
   return Uint8Array.from(hexadecimal.match(/../g), pair => parseInt(pair, 16));
@@ -126,6 +161,9 @@ export async function snapshot(data, network, now, owner) {
   const ids = nodes.map(node => node?.id);
   check(ids.every(nodeId) && new Set(ids).size === ids.length);
   check(nodes.every(node => hex(node.auth_key, 64 + 5184)));
+  check(new Set(nodes.map(n => n.auth_key.slice(0, 64))).size === nodes.length);
+  check(new Set(nodes.map(n => n.auth_key.slice(64))).size === nodes.length);
+  validatePolicy(config.network);
   return JSON.stringify(ids);
 }
 
@@ -148,9 +186,10 @@ export function verifyNotice(n, snapshotBody) {
   const { manifest, lease } = JSON.parse(snapshotBody);
   check(n.generation === lease.generation && n.manifest_hash === lease.manifest_hash, 409);
   check(n.issued >= manifest.issued && n.expires <= lease.expires);
-  const { nodes } = JSON.parse(manifest.payload).network;
+  const { nodes, policy } = JSON.parse(manifest.payload).network;
   const sender = nodes.find(node => node.id === n.sender);
-  check(sender && nodes.some(node => node.id === n.recipient), 403);
+  const recipient = nodes.find(node => node.id === n.recipient);
+  check(sender && recipient && permits(policy, sender, recipient, n), 403);
   check(hex(sender.auth_key, 64 + 5184));
   const key = bytes(sender.auth_key);
   verify({ ed: key.subarray(0, 32), pq: key.subarray(32) },

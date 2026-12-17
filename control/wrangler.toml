@@ -6,6 +6,10 @@ preview_urls = false
 
 [vars]
 NETWORK_ID = "lab"
+# Required before serving any requests. Obtain this pin from the verified
+# owner-public.json, and set the floor to the last independently confirmed generation.
+OWNER_KEYS = ""
+MIN_GENERATION = 0
 
 [[d1_databases]]
 binding = "DB"

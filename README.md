@@ -8,6 +8,8 @@ nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes
 
 [Downloads](https://github.com/penguin425/nagiori/releases) · [Verify a release](docs/release.md) · [Security reports](SECURITY.md) · [Design](docs/nagiori-design.md) · [PDF](docs/nagiori-design.pdf) · [Test results](docs/verification.md)
 
+**Upgrading sync from v0.4.1?** That release uses the earlier Worker and D1 schema. Deploying the updated sync service from `main` requires a [migration](docs/sync.md#upgrade-and-recovery). Pin the owner keys, set the minimum generation, apply the schema and republish a verified snapshot before reconnecting nodes.
+
 ## How nagiori compares
 
 In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.
@@ -24,6 +26,12 @@ In v3, **each affected node must approve new access** even when the administrato
 This comparison reflects public documentation and source code as of December 16, 2026. The nagiori column assumes **v3 with `--pq auto`**. Omitting `--pq` selects v1, which lacks post-quantum key exchange and local approval for new access.
 
 [TailRemote](https://github.com/LewisOrton/tailremote) provides browser-based remote desktop access over an existing LAN or VPN.
+
+## What still needs a relay?
+
+In v0.4.1, manually enrolled v3 nodes can [fetch signed updates and connection requests](docs/sync.md) over outbound HTTPS. A request only notifies the recipient. In [relay mode](docs/relay.md), peers behind NAT can send encrypted data directly over UDP, but they still use the TCP relay for initial key exchange and every key rotation.
+
+Design Rev. 0.5 lists the remaining work on [management and configuration (G01–G06)](docs/nagiori-design.md#gap-list) and [connectivity (G07–G12)](docs/nagiori-design.md#connection-gaps). Chapters 28–32 describe the proposed design. The [acceptance tests (T11–T20)](docs/nagiori-design.md#acceptance-tests) include establishing a direct path and rotating keys without a relay.
 
 ## Get started on Linux
 

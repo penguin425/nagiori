@@ -25,5 +25,6 @@ __pycache__/
 Thumbs.db
 
 **/notifications.dat
+**/notifications-backup.dat
 **/*.p12
 **/*.pfx

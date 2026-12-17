@@ -4,5 +4,9 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/post-quantum": "0.8.0"
   }
 }

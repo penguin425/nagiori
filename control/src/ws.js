@@ -1,49 +1,117 @@
+import { authority } from "./authority.js";
+import { validDeadline } from "./session.js";
 export { default } from "./worker.js";
 
+const RECHECK_MS = 60_000;
+
+function authorizedUntil(members, { node, fingerprint, deadline }) {
+  const member = members.get(fingerprint);
+  if (!member || member.node_id !== node || !validDeadline(deadline)) return 0;
+  const expires = Math.min(deadline, member.lease_expires * 1000);
+  return validDeadline(expires) ? expires : 0;
+}
+
+function disconnect(ws) {
+  try {
+    ws.close(1008, "disconnected");
+  } catch {
+    // A closed socket must not interfere with the other nodes.
+  }
+}
+
 // Private Durable Object. Only the authenticated Worker can call these
-// routes. Persist the authenticated identity as a hibernating attachment.
+// routes. Persist the identity and the original deadline across hibernation.
 export class NetworkEvents {
   constructor(ctx, env) {
     this.ctx = ctx;
-    this.db = env.DB;
-    this.network = env.NETWORK_ID;
+    this.env = env;
+  }
+
+  async members() {
+    const { id, floor } = await authority(this.env);
+    const { results } = await this.env.DB.prepare(`
+      SELECT c.fingerprint, c.node_id, s.lease_expires FROM verified_snapshots s JOIN clients c
+        ON c.node_id IN (SELECT value FROM json_each(s.members))
+      WHERE s.authority=? AND s.generation>=? AND s.network=? AND s.version=3
+        AND s.lease_issued<=unixepoch() AND s.lease_expires>unixepoch()
+        AND c.role='node' AND c.active=1`
+    ).bind(id, floor, this.env.NETWORK_ID).all();
+    return new Map(results.map(row => [row.fingerprint, row]));
+  }
+
+  // Keep the earliest check across connections. The alarm is for idle
+  // cleanup only. A delayed alarm must never extend permission to send.
+  async schedule(deadline) {
+    const storage = this.ctx.storage;
+    const scheduled = await storage.getAlarm();
+    const next = Math.min(deadline, Date.now() + RECHECK_MS);
+    if (scheduled === null || next < scheduled) await storage.setAlarm(next);
+  }
+
+  async connect(request) {
+    const node = request.headers.get("X-Node");
+    const fingerprint = request.headers.get("X-Fingerprint");
+    const deadline = Number(request.headers.get("X-Session-Deadline"));
+    if (!node || !fingerprint || !validDeadline(deadline) || request.headers.get("Upgrade") !== "websocket") {
+      return new Response(null, { status: 403 });
+    }
+    const session = { node, fingerprint, deadline };
+    const expires = authorizedUntil(await this.members(), session);
+    if (!expires) return new Response(null, { status: 403 });
+    await this.schedule(expires);
+    if (!validDeadline(expires)) return new Response(null, { status: 403 });
+    if (this.ctx.getWebSockets(node).length >= 2 || this.ctx.getWebSockets().length >= 512) {
+      return new Response(null, { status: 429 });
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, [node]);
+    server.serializeAttachment(session);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async recheck(peers, notify) {
+    if (!peers.length) return;
+    try {
+      const active = await this.members();
+      let next = Infinity;
+      for (const ws of peers) {
+        try {
+          const expires = authorizedUntil(active, ws.deserializeAttachment());
+          if (!expires) {
+            disconnect(ws);
+            continue;
+          }
+          if (notify) ws.send("sync");
+          next = Math.min(next, expires);
+        } catch {
+          // Includes legacy attachments with no usable identity.
+          disconnect(ws);
+        }
+      }
+      if (!notify && next !== Infinity) await this.schedule(next);
+    } catch {
+      // Loss of the optional channel is safe. The node keeps polling.
+      for (const ws of peers) disconnect(ws);
+    }
+  }
+
+  async alarm() {
+    await this.recheck(this.ctx.getWebSockets(), false);
   }
 
   async fetch(request) {
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/connect") {
-      const node = request.headers.get("X-Node");
-      const fingerprint = request.headers.get("X-Fingerprint");
-      if (!node || !fingerprint || request.headers.get("Upgrade") !== "websocket") {
-        return new Response(null, { status: 403 });
+      try {
+        return await this.connect(request);
+      } catch {
+        return new Response(null, { status: 503 });
       }
-      if (this.ctx.getWebSockets(node).length >= 2 || this.ctx.getWebSockets().length >= 512) {
-        return new Response(null, { status: 429 });
-      }
-      const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server, [node]);
-      server.serializeAttachment({ node, fingerprint });
-      return new Response(null, { status: 101, webSocket: client });
     }
     if (request.method !== "POST" || path !== "/sync") return new Response(null, { status: 404 });
     const recipient = request.headers.get("X-Recipient");
     const peers = recipient ? this.ctx.getWebSockets(recipient) : this.ctx.getWebSockets();
-    if (!peers.length) return new Response(null, { status: 204 });
-    const { results } = await this.db.prepare(`
-      SELECT c.fingerprint, c.node_id FROM snapshots s JOIN clients c
-        ON c.node_id IN (SELECT value FROM json_each(s.members))
-      WHERE s.network=? AND c.role='node' AND c.active=1`
-    ).bind(this.network).all();
-    const active = new Map(results.map(p => [p.fingerprint, p.node_id]));
-    for (const ws of peers) {
-      try {
-        const { node, fingerprint } = ws.deserializeAttachment();
-        if (active.get(fingerprint) !== node) ws.close(1008, "disconnected");
-        else ws.send("sync");
-      } catch {
-        // A closed socket must not interfere with the other nodes.
-      }
-    }
+    await this.recheck(peers, true);
     return new Response(null, { status: 204 });
   }
 

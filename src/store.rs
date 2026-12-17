@@ -28,6 +28,7 @@ mod tests;
 
 const MAX_DOCUMENT: usize = 1024 * 1024;
 const MAX_RECORD: usize = 8 * MAX_DOCUMENT;
+const NOTIFICATION_LOGS: [&str; 2] = ["notifications.dat", "notifications-backup.dat"];
 
 pub fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -392,25 +393,30 @@ impl Store {
         );
         Ok(key)
     }
-    // Keep the short replay window separate from the signed-state checkpoint.
-    pub(crate) fn read_notifications(&self) -> Result<Option<Vec<u8>>> {
+    // Either private copy may have been lost or restored independently.
+    // Only absence is recoverable here. Unsafe permissions, links and read
+    // errors must not be interpreted as an empty replay window.
+    pub(crate) fn read_notifications(&self) -> Result<[Option<Vec<u8>>; 2]> {
         self.require_writer()?;
-        let path = self.dir.join("notifications.dat");
-        match fs::symlink_metadata(&path) {
-            Ok(_) => Ok(Some(read_secret_file(&path)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        let mut logs = [None, None];
+        for (slot, name) in logs.iter_mut().zip(NOTIFICATION_LOGS) {
+            let path = self.dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => *slot = Some(read_secret_file(&path)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(logs)
     }
 
     pub(crate) fn save_notifications(&self, bytes: &[u8]) -> Result<()> {
         self.require_writer()?;
         ensure!(bytes.len() <= MAX_DOCUMENT, "notification history full");
-        atomic(
-            &self.dir.join("notifications.dat"),
-            bytes,
-            WriteMode::Private,
-        )
+        for name in NOTIFICATION_LOGS {
+            atomic(&self.dir.join(name), bytes, WriteMode::Private)?;
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {

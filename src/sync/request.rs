@@ -88,11 +88,14 @@ impl Request {
                 && lower_hex(&self.pq_signature, 9254),
             "invalid request identity, configuration or encoding"
         );
+        // A request can predate a same-generation renewal. It must still
+        // expire within the lease the recipient is actually using.
         ensure!(
             active.start <= self.issued
                 && self.issued <= now
                 && now < self.expires
                 && self.expires <= active.end
+                && self.expires <= active.lease
                 && self.expires - self.issued <= TTL,
             "invalid request lifetime"
         );
@@ -269,16 +272,36 @@ struct History {
 }
 
 impl History {
-    fn load(store: &Store, now: u64) -> Result<Self> {
-        let Some(bytes) = store.read_notifications()? else {
-            return Ok(Self::default());
-        };
-        let history: Self = serde_json::from_slice(&bytes)?;
-        ensure!(
-            history.saved_at <= now && history.seen.len() <= MAX_SEEN,
-            "invalid notification history or clock rollback"
-        );
-        Ok(history)
+    fn load(store: &Store, now: u64) -> Result<(Self, bool)> {
+        let [primary, backup] = store.read_notifications()?;
+        let mut repair = primary != backup;
+        let mut merged = Self::default();
+        // The two atomic replacements can straddle a crash. Never choose a
+        // winner by timestamp alone, since several batches can share a second.
+        for bytes in [primary, backup].into_iter().flatten() {
+            let history: Self = serde_json::from_slice(&bytes)?;
+            ensure!(
+                history.saved_at <= now && history.seen.len() <= MAX_SEEN,
+                "invalid notification history or clock rollback"
+            );
+            for (key, expires) in history.seen {
+                ensure!(
+                    expires <= history.saved_at.saturating_add(TTL)
+                        && key.split_once(':').is_some_and(|(sender, id)| {
+                            (1..=63).contains(&sender.len()) && lower_hex(id, 32)
+                        }),
+                    "invalid notification history entry"
+                );
+                if expires <= now {
+                    repair = true;
+                    continue;
+                }
+                let until = merged.seen.entry(key).or_default();
+                *until = (*until).max(expires);
+            }
+        }
+        ensure!(merged.seen.len() <= MAX_SEEN, "notification history full");
+        Ok((merged, repair))
     }
 
     fn add(&mut self, request: &Request, active: &Active, now: u64) -> Option<String> {
@@ -307,9 +330,7 @@ pub(super) fn receive(store: &Store, body: &[u8]) -> Result<Vec<String>> {
         active.checked_at <= now && now < active.lease,
         "request clock or lease changed"
     );
-    let mut history = History::load(store, now)?;
-    let old_count = history.seen.len();
-    history.seen.retain(|_, expires| *expires > now);
+    let (mut history, repair) = History::load(store, now)?;
     let mut output = Vec::new();
     for raw in batch {
         let text = raw.get();
@@ -323,7 +344,7 @@ pub(super) fn receive(store: &Store, body: &[u8]) -> Result<Vec<String>> {
             output.push((line, request.expires));
         }
     }
-    if output.is_empty() && history.seen.len() == old_count {
+    if output.is_empty() && !repair {
         return Ok(vec![]);
     }
     let finished = store::now()?;
@@ -332,12 +353,17 @@ pub(super) fn receive(store: &Store, body: &[u8]) -> Result<Vec<String>> {
         "request clock or lease changed"
     );
     history.saved_at = finished;
-    // Persist under the state writer lock before releasing a line. A crash
-    // after this write can lose a notification but cannot deliver it twice.
+    // Require both durable writes before release. A crash may lose a hint.
+    // Restoring the entire state directory still requires external recovery.
     store.save_notifications(&serde_json::to_vec(&history)?)?;
+    let released = store::now()?;
+    ensure!(
+        finished <= released && released < active.lease,
+        "request clock or lease changed"
+    );
     Ok(output
         .into_iter()
-        .filter_map(|(line, expires)| (finished < expires).then_some(line))
+        .filter_map(|(line, expires)| (released < expires).then_some(line))
         .collect())
 }
 
@@ -364,6 +390,44 @@ mod tests {
     }
 
     #[test]
+    fn replay_copies_merge_live_entries_and_reject_uncertain_state() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let dir = base.path().join("history");
+        store::init(&dir, Role::Owner, "lab", None, None, Mode::Disabled, None)?;
+        let node = Store::open(&dir)?;
+        let key = |i: usize| format!("alice:{i:032x}");
+        let history = |seen| {
+            serde_json::to_vec(&History {
+                saved_at: 100,
+                seen,
+            })
+        };
+        let primary = dir.join("notifications.dat");
+        let backup = dir.join("notifications-backup.dat");
+        let old = history([(key(1), 140), (key(2), 120)].into())?;
+        // Existing single-file histories remain readable after an upgrade.
+        store::new_secret_file(&primary, &old)?;
+        let (migrated, repair) = History::load(&node, 110)?;
+        assert!(repair);
+        assert_eq!(migrated.seen.len(), 2);
+        store::new_secret_file(&backup, &history([(key(1), 150), (key(3), 160)].into())?)?;
+        let (merged, repair) = History::load(&node, 120)?;
+        assert!(repair);
+        assert_eq!(merged.seen, [(key(1), 150), (key(3), 160)].into());
+        assert!(History::load(&node, 99).is_err());
+        std::fs::write(&backup, b"{}")?;
+        assert!(History::load(&node, 120).is_err());
+        std::fs::write(&backup, history([(key(1), 100 + TTL + 1)].into())?)?;
+        assert!(History::load(&node, 120).is_err());
+        let full = (3..3 + MAX_SEEN).map(|i| (key(i), 150)).collect();
+        std::fs::write(&backup, history(full)?)?;
+        assert!(History::load(&node, 120).is_err());
+        // An expired entry can be pruned without dropping any current entry.
+        assert_eq!(History::load(&node, 140)?.0.seen.len(), MAX_SEEN);
+        Ok(())
+    }
+
+    #[test]
     fn auto_request_requires_current_access_and_survives_restart() -> Result<()> {
         let base = tempfile::tempdir()?;
         let dir = base.path().join("request-lab");
@@ -371,7 +435,7 @@ mod tests {
         let mut admin = Store::open(&dir.join("admin"))?;
         let laptop = Store::open(&dir.join("laptop"))?;
         let mut receiver = Store::open(&dir.join("server"))?;
-        let active = Active::current(&receiver)?;
+        let mut active = Active::current(&receiver)?;
 
         assert!(sign(&dir.join("laptop"), "server", "tcp", 22).is_err());
         assert!(sign(&dir.join("admin"), "server", "TCP", 22).is_err());
@@ -383,6 +447,12 @@ mod tests {
         assert!(hint.expires - hint.issued <= TTL);
         assert!(hint.verify(&active, hint.expires).is_err());
         assert!(hint.verify(&active, hint.issued - 1).is_err());
+        let lease = active.lease;
+        active.lease = hint.expires - 1;
+        assert!(hint.verify(&active, hint.issued).is_err());
+        active.lease = hint.expires;
+        hint.verify(&active, hint.issued)?;
+        active.lease = lease;
         assert!(hint
             .verify(&Active::current(&laptop)?, hint.issued)
             .is_err());
@@ -417,6 +487,23 @@ mod tests {
         drop(receiver);
         receiver = Store::open(&dir.join("server"))?;
         assert!(receive(&receiver, mixed.as_bytes())?.is_empty());
+        let primary = dir.join("server/notifications.dat");
+        let backup = dir.join("server/notifications-backup.dat");
+        let original = std::fs::read(&primary)?;
+        assert_eq!(std::fs::read(&backup)?, original);
+        for path in [&primary, &backup] {
+            std::fs::remove_file(path)?;
+            assert!(receive(&receiver, mixed.as_bytes())?.is_empty());
+            assert_eq!(std::fs::read(&primary)?, std::fs::read(&backup)?);
+        }
+        let fresh = String::from_utf8(sign(&dir.join("admin"), "server", "tcp", 22)?)?;
+        let batch = format!("[{valid},{fresh}]");
+        assert_eq!(receive(&receiver, batch.as_bytes())?.len(), 1);
+        std::fs::write(&primary, original)?;
+        drop(receiver);
+        receiver = Store::open(&dir.join("server"))?;
+        assert!(receive(&receiver, batch.as_bytes())?.is_empty());
+        assert_eq!(std::fs::read(&primary)?, std::fs::read(&backup)?);
 
         let mut stale: Request = serde_json::from_str(&valid)?;
         stale.generation += 1;

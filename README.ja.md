@@ -10,6 +10,8 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 **隔離環境向けの検証版です。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。実際の業務ネットワークや機密データには使用しないでください。
 
+**同期サービスを v0.4.1 から更新する場合**　v0.4.1 は旧版の Worker と D1 スキーマを使います。`main` の同期サービスに更新するには[移行作業](docs/sync.ja.md#更新と復旧)が必要です。所有者鍵の固定、世代の下限設定、スキーマの適用、検証済み設定の再配布を済ませてから端末を再接続してください。
+
 ## メッシュVPNの比較
 
 nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
@@ -26,6 +28,12 @@ nagiori の v3 では、管理者が署名した設定でも、**新たな通信
 2026年12月16日時点の公開資料と実装に基づきます。nagiori の比較対象は **`--pq auto` を指定した v3** です。省略時は v1 で、量子耐性鍵交換と権限拡大時の端末承認は無効です。
 
 [TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
+
+## 中継サーバーが必要な場面
+
+v0.4.1 では、手動で登録した v3 端末が外向きの HTTPS 接続で[署名済み設定と接続要求を取得](docs/sync.ja.md)できます。接続要求は相手への通知に限られます。[中継モード](docs/relay.ja.md)では、NAT 配下の端末同士が暗号化したデータを UDP で直接送受信できても、初回の鍵交換とその後の鍵更新には毎回 TCP 中継が必要です。
+
+基本設計書 Rev. 0.5 では、[管理と設定配布（G01〜G06）](docs/nagiori-design.ja.md#gap-list)と[接続と中継（G07〜G12）](docs/nagiori-design.ja.md#connection-gaps)の残課題を整理しました。第28〜32章に次期設計案を示し、[受入試験（T11〜T20）](docs/nagiori-design.ja.md#acceptance-tests)に中継なしでの直結と鍵更新を含めています。
 
 ## Linuxでソースから始める
 
@@ -217,7 +225,7 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 
 ## 実装の範囲
 
-- 基本設計書 Rev. 0.4 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
+- 基本設計書 第22〜25章の実装は [中継](src/relay.rs)、[経路選択](src/relay/path.rs)、[管理画面](src/console.rs)、[デスクトップ接続](src/desktop.rs) を参照。
 - 第19〜21章の実装は [TLSの相互認証](src/auto/tls.rs)、[鍵の更新と期限管理](src/auto/rotate.rs)、[アクセス差分](crates/policy/src/impact.rs)、[端末の承認](src/review.rs) を参照。
 - [検証結果と基本設計書への対応](docs/verification.ja.md)
 - [信頼の前提、期限、失効、運用上の制約](docs/operations.ja.md)

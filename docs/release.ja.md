@@ -21,11 +21,34 @@ git push origin refs/tags/v0.4.1
 - `v0.4.1` は通常のリリース、`v0.5.0-rc.1` はプレリリースになる。プレリリースは Latest に指定しない。ビルドメタデータ（`+build` など）は扱わない。
 - ローカルでのタグ作成、通常のブランチへの push、PR、手動実行、定期実行では公開しない。公開前に試すには Actions で **CI and release → Run workflow** を選ぶ。配布物は各実行の Artifacts から7日間取得できる。
 - タグとバージョンの不一致、検査の失敗、配布物の不足、ビルド中のタグの移動・削除を検出した場合は公開しない。タグの付け替えで既存リリースを更新する処理はない。一時的な失敗は Actions から再実行し、公開途中の下書きが残っていれば先に内容を確認する。公開済みの修正には新しいバージョンを使う。
-- 公開ジョブだけがリポジトリへの書き込み権限を持つ。`main` の保護とタグの保護は別設定なので、リリース権限を限定したい場合は GitHub の Rulesets で `v*` タグの作成・変更・削除を制限する。
+- タグの公開ジョブだけが書き込み権限を持つ。4種類のビルド成果物を確認後、GitHub Actions の OIDC と Sigstore を使い、4つのアーカイブとチェックサム一覧を対象にビルドの来歴証明に署名する。証明は GitHub がリポジトリに保存する。署名に失敗した場合は公開を止める。このジョブではプロジェクトのコードをチェックアウトしたり実行したりしない。
+- `main` の保護とタグの保護は別設定なので、GitHub の Rulesets で `v*` タグの作成・変更・削除を制限する。来歴証明でワークフローとソースのコミットを特定できる。コードのレビュー実施や安全性までは保証しない。
 
 ## ダウンロードしたファイルを確認する
 
-同じリリースから対象のアーカイブと `nagiori-<バージョン>-SHA256SUMS.txt` を取得する。下の例では `0.4.1` を使う。
+同じリリースから対象のアーカイブと `nagiori-<バージョン>-SHA256SUMS.txt` を取得する。
+
+### 発行元の確認
+
+更新後のワークフローで公開したタグでは、下記の検証オプションに対応する新しい [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) を使う。シェルで `VERSION` に先頭の `v` を除いた版番号、`ARCHIVE` にダウンロードしたアーカイブ名、`COMMIT` に信頼できる別経路で確認した承認済みコミットの完全な ID を設定する。注釈付きタグでもコミット自体の ID を使う。
+
+```sh
+(
+  set -eu
+  for file in "${ARCHIVE:?}" "nagiori-${VERSION:?}-SHA256SUMS.txt"; do
+    gh attestation verify "$file" --repo penguin425/nagiori \
+      --signer-workflow penguin425/nagiori/.github/workflows/ci.yml \
+      --source-ref "refs/tags/v$VERSION" --source-digest "${COMMIT:?}" \
+      --deny-self-hosted-runners
+  done
+)
+```
+
+どちらかの検証に失敗したら作業を止める。OS 用インストーラーや GitHub が自動生成するソースアーカイブは来歴証明の対象外。**v0.4.1 はこの仕組みの導入前に公開した。** 過去の配布物への署名の追加は行っていない。チェックサムだけでは発行元を認証できない。
+
+### SHA-256 の照合
+
+ファイル名の例は v0.4.1。取得したバージョンに置き換えて使う。
 
 | 環境 | アーカイブ |
 |---|---|
@@ -42,7 +65,7 @@ sha256sum --check --ignore-missing nagiori-0.4.1-SHA256SUMS.txt
 
 macOS では `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`、Windows の PowerShell では `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256` の値を一覧の該当行と照合する。違っていた場合は実行しない。
 
-アーカイブには `nagiori/bin/` 以下の実行ファイルと第三者ライセンス一覧、ソース、設計書、利用手順が入る。OpenSSL は各バイナリに組み込む。Windows の Wintun DLL は別途必要。[デスクトップ版の注意点](desktop.ja.md)も確認する。SHA-256 はファイルの整合性を調べるもので、配布元の署名は付かない。
+アーカイブには `nagiori/bin/` 以下の実行ファイルと第三者ライセンス一覧、ソース、設計書、利用手順が入る。OpenSSL は各バイナリに組み込む。Windows の Wintun DLL は別途必要。[デスクトップ版の注意点](desktop.ja.md)も確認する。
 
 ## CI で確認する範囲
 

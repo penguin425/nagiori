@@ -2,18 +2,16 @@
 
 **English** · [日本語](nagiori-design.ja.md) · [PDF](nagiori-design.pdf)
 
-> **Release update** — This revision predates the optional [signed configuration sync service](sync.md) included in v0.4.0. The first enrollment still requires manual verification.
-
-**For design review | Rev. 0.4 | December 16, 2026**
+**For design review | Rev. 0.5 | December 17, 2026**
 
 nagiori connects nodes at home or at work while preserving existing DNS settings, firewall rules and LAN routes. An administrator approves nodes and traffic rules. Each node independently verifies the configuration it receives and the identity of its peers.
 
 > **Design criteria**\
 > An attacker who takes over the distribution server must still be unable to enroll a node or broaden SSH access. Users must be able to inspect proposed changes to their operating system before connecting.
 
-### Focus of the v0.4.0 prototype
+### What v0.4.1 supports
 
-Nodes behind NAT exchange keys through a relay and send data directly once they confirm reachability. The local management console lets administrators review permission changes. Testing on physical Windows and macOS systems is still pending.
+After manual enrollment, v3 nodes can [sync signed configurations and receive connection requests](sync.md). A request grants no access. In relay mode, data can travel directly between peers. Initial key exchange and rekeying still use the relay over TCP.
 
 ### How to read this document
 
@@ -28,14 +26,17 @@ Nodes behind NAT exchange keys through a relay and send data directly once they 
 | 19–21 | Automatic key exchange and local approval | What does v3 require to connect, and what does each node approve? |
 | 22–23 | NAT traversal and relay servers | Which path carries traffic, and what can the relay see? |
 | 24–25 | Management console, Windows and macOS | What can operators do in the console, and what has been tested on each OS? |
+| 26–27 | Gaps and priorities | What remains open and how do we judge completion? |
+| 28–31 | Configuration sync and peer connectivity | Who authorizes changes and how do peers connect? |
+| 32–33 | Operations and acceptance tests | What evidence do we need before deployment? |
 
-Chapters 01–15 describe the target design. Chapters 16–25 describe the prototype. In this revision, operators distribute signed documents manually. Automatic enrollment and the distribution API are still pending. See [the verification report](verification.md) for test results and open questions.
+Rev. 0.5 identifies this document. Chapters 01–15 set design goals, 16–25 describe the prototype, and 26–33 compare v0.4.1 (`d7bd567`) with the proposed design. See the [verification record](verification.md) for measured results.
 
 ## 01 Scope and requirements
 
 The operational issues described in [“I want to stop using Tailscale”](https://mq1.dev/entry/j7zvrsp48lb) inspired this design. The individual reports guide our reproduction tests. This document makes no assessment of any particular current product version.
 
-### Scope of the initial release
+### Target requirements for the initial release
 
 | Area | Initial requirements | Planned extensions |
 |---|---|---|
@@ -43,10 +44,10 @@ The operational issues described in [“I want to stop using Tailscale”](https
 | R2 Addressing | Let administrators choose the IPv4 range. Assign a /32 to each node. Apply no blanket restriction to 100.64.0.0/10 | IPv6 /128 addresses and overlap detection |
 | R3 Host networking | Manage only the TUN interface and required peer routes. Leave existing firewall rules, NAT, fwmark and the default route unchanged | A proxy for SOCKS5 and SSH, an opt-in Managed mode |
 | R4 MTU | Validate the configured value and explain why a value exceeds the outer path's capacity | Probe each path and reassess it when conditions change |
-| R5 Access control | Evaluate ordered allow and deny rules at both endpoints. Deny unmatched traffic | Show the impact of rule changes in the management console |
+| R5 Access control | Apply ordered allow and deny rules at both ends. Deny unmatched traffic. Show rule changes locally | Separate the authority to draft, approve and publish changes |
 | R6 Authentication and operations | Support a local administration CLI, node keys and signed approvals without requiring external SSO | Passkeys, optional OIDC and web administration |
-| R7 Connectivity | Use direct UDP connections for WireGuard. In v3, also use TCP for key exchange | NAT traversal, relaying of encrypted traffic and automatic path selection |
-| R8 Verifiability | Plan to release the client, distribution service and signing tools as open source | Reproducible builds and independent audits |
+| R7 Connectivity | Carry WireGuard traffic over UDP. Use TCP for v3 key exchange, directly or via a relay | Automatic NAT traversal and rekeying without a relay where possible. Policy-controlled fallback |
+| R8 Verifiability | Publish the client, distribution service and signing tools as open source | Authenticated releases, reproducible builds and independent audits |
 
 ### Initial deployment assumptions
 
@@ -57,7 +58,7 @@ The initial design assumes a small organization, a single network, Linux hosts a
 
 ## 02 Architecture and trust boundaries
 
-Separate the path used to distribute administrator-approved configurations from the path carrying data between nodes. Under normal operation, application traffic bypasses the management server.
+The control service delivers signed configurations and connection requests. VPN traffic travels directly between nodes or through a separate relay. This separation also applies to the cloud deployment in Chapter 28.
 
 ```mermaid
 flowchart TB
@@ -70,7 +71,7 @@ flowchart TB
     R <-.-> B
 ```
 
-### Roles on a Linux node
+### Proposed roles on a Linux node
 
 | Component | Permitted operations | Restrictions and isolation |
 |---|---|---|
@@ -81,19 +82,19 @@ flowchart TB
 
 ### Server isolation
 
-The distribution server stores enrollment requests, public information and signed documents. The renewal authority maintains the latest generation approved by the owner in a separate administrative domain. The two services have separate databases and administrator credentials. Each node pins the owner's public key in advance.
+The distribution server stores signed documents and connection requests. Chapter 04 proposes adding enrollment requests. The renewal authority stores the latest owner-approved generation separately and shares no database or administrator credentials with the distributor. Each node pins the owner’s public keys.
 
 > **Impact of an outage**\
-> Known nodes can continue communicating during a distribution outage while their verified configuration remains valid. If the control plane stays unavailable until expiry, all traffic stops, including established connections.
+> During a distribution outage, established traffic can continue only while the path, verified manifest, lease and peer keys remain valid. Stop affected traffic as soon as any required authorization or key expires.
 
 ## 03 Threat model and limits of protection
 
-The design protects application traffic, node private keys, the mapping between members and permissions, and existing host settings. Treat data from peers, the distribution server and any future relay as untrusted until verified.
+The design protects application traffic, node private keys, the mapping between members and permissions, and existing host settings. Treat data from peers, the distribution server and relays as untrusted until verified.
 
 | Threat | Protection | Residual risk |
 |---|---|---|
 | Interception or tampering in transit | WireGuard between nodes and TLS 1.3 with certificate verification for control traffic | Observers can see timing, outer peer IP addresses and traffic volume. They can also disrupt communication |
-| Compromised distribution server | Verify signatures against the pinned owner key and independently verify the renewal key | Exposure of configuration data and public keys, withheld updates and continued use of old permissions until expiry |
+| Compromised distribution server | Verify owner and renewal signatures locally. Check local approval of new v3 grants | Exposure of configuration and request metadata, interrupted delivery and stale permissions until expiry |
 | Compromised enrolled node | Match the peer key to the source IP at the receiver and restrict destinations and services | The compromised node can use services it already has permission to access |
 | Leaked lease signing key | Each node verifies the owner-signed configuration and the expiry of the delegation | Nodes that have missed an update may continue using an old configuration until the delegation expires |
 | Leaked owner key | Keep the key offline, encrypt backups and check changes before signing | Loss of the trust anchor requires reconfiguration through an independent channel |
@@ -112,26 +113,26 @@ The design protects application traffic, node private keys, the mapping between 
 
 ## 04 Initial enrollment and management API
 
-A node needs separate permissions to submit an enrollment request and to join the VPN. An invitation grants permission to apply. An administrator uses the owner's signing machine to review the applicant's keys and proposed permissions.
+v0.4.1 requires [manual enrollment](auto.md). In the proposed flow, an invitation lets a node apply. The owner signs membership and policy changes. Chapter 21 covers local approval of new permissions.
 
-### Enrolling a node
+### Proposed enrollment flow
 
-1. **Pin the trust anchor.** The owner generates a network ID and signing keys using the key combinations in Chapter 16. The node administrator checks the distribution URL, TLS trust information and fingerprint of the owner's public key over an independent channel they already trust. The node rejects attempts by the distribution server to replace the pinned key.
-2. **Generate keys locally.** The packet engine generates the WireGuard key pair. The control agent generates the TLS client key pair. Store the private keys in separate protected locations and include only public information in the request.
+1. **Pin trust anchors.** The owner creates the network ID and signing keys (Chapters 16 and 19). The node administrator verifies the ID, distribution URL, TLS trust information and owner key fingerprints independently. The distributor cannot replace pinned keys.
+2. **Generate keys locally.** Create separate WireGuard, node authentication and TLS client keys. Keep private keys on the node. Bind proof of possession to the application.
 3. **Submit the request.** Read a single-use invitation from standard input or a protected file. Its default lifetime is 10 minutes. The server stores a digest and marks the invitation as used in an atomic operation.
-4. **Verify the public keys.** The node displays a combined fingerprint of the network ID, both public keys and the request ID. The owner checks it over an independent channel, then reviews the virtual IP, group memberships and impact on existing ACLs in the signing tool.
-5. **Approve enrollment.** The owner signs a new generation and transfers it to the independent renewal authority. The node waits for a configuration containing its pair of public keys. The WireGuard handshake confirms that the peer holds the corresponding private key.
+4. **Verify all public keys.** The owner checks a fingerprint covering the network ID, all submitted public keys and the request ID through an independent channel, then reviews the virtual IP, groups and ACL impact.
+5. **Approve enrollment.** The owner signs a new generation and sends it to the renewal authority. The node verifies its own entry and the lease before activation. The WireGuard handshake confirms possession of the peer’s traffic key.
 
-### Proposed minimum control API
+### Enrollment proposals and existing distribution endpoints
 
-| Operation | Authentication and input | Response and constraints |
+| Operation | Status and authentication | Purpose |
 |---|---|---|
-| POST /v1/joins | Server-authenticated TLS, invitation, certificate signing request and WireGuard public key | Return a request ID and an enrollment client certificate. VPN traffic remains disabled |
-| GET /v1/me | Mutual TLS and the request associated with the client's public key | Return only that client's review status. A rejected client must apply again |
-| GET /v1/snapshot | Mutual TLS. The server also checks that the client key is approved | Return a snapshot containing the signed manifest and lease. Return 403 for an unapproved key |
-| POST /v1/publish | Mutual TLS reserved for the renewal authority and signed documents | Apply the update atomically subject to a generation check. Repeating the same submission is idempotent |
+| POST /v1/joins | Proposed. Server-authenticated TLS, invitation, certificate signing request and node public keys | Issue a request ID and a certificate for enrollment only |
+| GET /v1/me | Proposed. Mutual TLS (mTLS) with the applicant’s certificate | Show only the applicant’s status. Reapply after rejection |
+| GET /v1/snapshot | v0.4.1. Registered node certificate over mTLS and current membership | Fetch the signed manifest and lease for local verification |
+| POST /v1/publish | v0.4.1. Publisher certificate over mTLS | Publish a snapshot subject to generation and lease checks. Nodes verify signatures |
 
-Certificates issued by the distribution service's CA authenticate API clients. The owner retains exclusive authority to approve membership. Routine certificate renewal requires proof of possession of the same enrolled key. Replacing the key requires fresh approval. Administrators can issue invitations and approve requests only through the local CLI.
+API certificates authenticate clients. v0.4.1 registers leaf certificate fingerprints separately from VPN keys. Proposed certificate renewal requires proof of the enrolled key and fresh owner approval for a key change. See Chapter 29 for enrollment controls.
 
 ## 05 Signed manifests and leases
 
@@ -144,7 +145,7 @@ The owner retains the authority to change policy. Delegating routine lease renew
 | Configuration manifest | Owner. Document type, version, network ID, generation, effective and expiry times, renewal public key, node list and ACL | Pin the owner key. Approval lasts at most 30 days. The contents of a generation are immutable |
 | Lease | Renewal authority. Document type, version, network ID, generation, SHA-256 digest of the manifest, issue and expiry times | Verify the signature with the renewal key in the manifest and match the generation and digest. The lease lasts at most 24 hours and expires no later than the manifest |
 
-Each node entry includes its ID, WireGuard public key, control key fingerprint, virtual IP, groups and a fixed endpoint for nodes that listen for connections. Retain revoked virtual IPs in the address registry and never reassign them to another node. Reject the entire configuration for duplicate IDs, keys or IPs, undefined groups, unknown permissions or an unsupported version. In the initial release, every member receives the entire node list, so members can see one another's configuration details.
+Each entry specifies an ID, WireGuard key, virtual IP, groups and an endpoint. v3 adds the authentication keys in Chapter 19. Keep API certificate fingerprints separate. Reserve revoked IPs in a registry. Reject duplicate IDs, keys or IPs, undefined groups, unknown permissions and unsupported versions. Members can see the entire signed node list.
 
 ### Defining the exact bytes to sign
 
@@ -154,7 +155,7 @@ Each node entry includes its ID, WireGuard public key, control key fingerprint, 
 
 ### Renewal and availability
 
-The renewal authority durably stores only the most recent generation transferred by the owner. It issues a lease on receipt and every six hours thereafter. It refuses requests from the distribution server to reissue leases for earlier generations. Nodes poll about every 60 seconds, adding jitter to spread the load.
+The proposed schedule issues a lease for the latest approved generation on receipt and every six hours thereafter. Never renew an earlier generation on the distributor’s instruction. In v0.4.1 operators schedule `nagiori renew` and delivery separately. Optional v3 sync polls every 60 seconds by default, with jitter.
 
 > **Operational cost**\
 > The owner must sign again within 30 days. Warn the owner seven days and 24 hours before expiry. Shorter leases reduce revocation delays and increase the chance that a control plane outage will interrupt traffic.
@@ -170,7 +171,7 @@ Verify each incoming configuration, persist it and then apply it. A process fail
 | Unenrolled or under review | Trust information is missing or approval is pending | Allow only enrollment traffic. Keep the TUN interface and peers inactive |
 | Active | Signatures, validity periods, local membership and routes pass verification | Forward permitted flows and schedule the next update |
 | Awaiting an update | Distribution outage, damaged document or older generation received | Use the valid local configuration until it expires. Keep its original deadline |
-| Forwarding suspended | Applying a new generation, a conflict, a storage failure or an HTTP 403 from the update API | Stop forwarding immediately. A 403 alone cannot establish revocation. Resume only after successful authentication and configuration retrieval |
+| Forwarding suspended | Applying a generation, a conflict, storage failure or HTTP 401/403 on a sync or snapshot fetch | Stop immediately. Denial alone cannot prove revocation. Reauthenticate and verify a fresh snapshot before resuming |
 | Expired or time unknown | A deadline passes or the node cannot establish a trustworthy time after restart | Stop existing traffic too. Resume after verifying the time and a fresh lease |
 | Removed or revoked | A valid newer generation excludes the local node | Remove sessions and routes. Require renewed approval before connecting |
 
@@ -260,7 +261,7 @@ The example limits general access to HTTPS. To implement the article's policy of
 
 ## 09 Linux network changes and cleanup
 
-In the initial release, Minimal mode manages only the virtual interface, the local address and per-peer routes. It respects existing packet filters and never inserts an allow rule automatically when those filters block traffic.
+Minimal mode should manage only the interface, local address and peer routes, leaving packet filters intact. In v0.4.1 the [Linux lab launcher](../crates/net/README.md) sets up TUN. The unprivileged engine verifies signatures. The helper and the following preview describe the target design.
 
 ### Previewing changes before connecting
 
@@ -290,7 +291,7 @@ conflicts  0       apply  no
 
 ## 10 Path selection, MTU and name resolution
 
-Prefer direct connections. Preserve the node ID, WireGuard peer key and applicable ACL across path changes. Use the peer's outer IP only to find a reachable endpoint. Authenticate the peer independently.
+Prefer direct connections where signed policy permits. Keep the node ID, WireGuard key and ACL unchanged across paths. Outer IP addresses identify possible routes. Authenticate the peer separately.
 
 ### Extending direct connectivity with relays
 
@@ -298,9 +299,9 @@ Prefer direct connections. Preserve the node ID, WireGuard peer key and applicab
 |---|---|---|
 | Initial release | The node behind NAT initiates a connection to an approved fixed endpoint and sends keepalives if needed. The listener learns a return address only from authenticated packets | Report enough status for the operator to check the destination, firewall and routes |
 | Beta discovery | Use STUN to learn candidate external addresses, exchange them over an authenticated control channel and test reachability from both ends | Limit probe destinations and attempts. Reject unapproved internal targets, special addresses and arbitrary URLs |
-| Beta relay | If direct connectivity fails, open an outbound connection to an approved HTTPS relay. Forward the encrypted WireGuard packets through it | Limit bandwidth and connection counts. Return to a direct path once verified. Never fall back to plaintext |
+| Optional relay | If direct access fails, use only relays permitted by signed policy. Stop when no permitted path works | Bound bandwidth and connections. Recheck permitted direct paths. Never fall back to plaintext |
 
-STUN and HTTPS relaying are candidates for future work. The prototype in Chapters 22–23 uses TCP for peer key exchange and UDP for data. The relay reports the addresses it observes as candidates for direct communication.
+In relay mode, v0.4.1 uses the relay for TCP key exchange and learns UDP candidates from it (Chapters 22–23). STUN, peer relays and HTTPS relays remain proposals (Chapters 30–31).
 
 ### Choosing the MTU
 
@@ -314,9 +315,9 @@ The initial release leaves the OS resolver unchanged. The planned extension will
 
 ## 11 Deployment, operations and recovery
 
-Start with a single distribution server process backed by SQLite. Use Docker Compose to provision the distribution API and a persistent volume. Run the renewal authority in a separate administrative domain. Never mount the owner's signing key in an online container.
+For v3, v0.4.1 supports file delivery and optional [Cloudflare Workers and D1 sync](sync.md). Chapter 28 also proposes a self-hosted SQLite service. Keep lease renewal in a separate administrative domain and owner keys offline.
 
-### Example workflow for administrators and users
+### Proposed CLI workflow
 
 ```text
 # Apply from the client node and wait for the owner's approval
@@ -336,7 +337,7 @@ Display the network name, active generation, remaining lease lifetime, each peer
 
 | Incident | Response | Recovery checks |
 |---|---|---|
-| Lost node | Remove its keys in a new generation. Stop the renewal authority from issuing further leases for the old generation. Revoke the API certificate | At each destination, confirm that the new generation is active and the previous flows are gone |
+| Lost node | Disable and revoke all its API certificates. Remove its keys in a new generation. Stop renewing the old generation | Confirm that every peer applies the change and closes existing flows |
 | Distribution failure | Isolate and restore the API and database. Reconcile them with the latest signed documents held by the renewal authority | Check lease expiry and audit records without rolling back the generation |
 | Leaked renewal key | Have the owner sign a manifest with a new renewal public key. Also distribute the new generation through an independent channel | Confirm that every node rejects the previous delegation. Isolate any node whose status remains unconfirmed |
 | Leaked owner key | Stop traffic, pin a new trust anchor over an independent channel and review all nodes and permissions again | Verify that nodes reject configurations signed by the old owner key |
@@ -348,7 +349,7 @@ Record enrollments, signing events, generation numbers, revocations, conflicts, 
 
 ## 12 Implementation and least privilege
 
-Organize the initial release as a Rust workspace. Validate every request that crosses a process boundary, including requests from legitimate processes. Review each feature that increases a node's privileges individually.
+The table proposes a future component layout. v0.4.1 combines several roles in one Rust CLI and implements the optional Worker in JavaScript. Verify every request across process boundaries and review each privilege increase.
 
 ### Component responsibilities
 
@@ -357,7 +358,7 @@ Organize the initial release as a Rust workspace. Validate every request that cr
 | `apps/cli`, `apps/agent` | User operations, enrollment requests, configuration retrieval and status display | Expose no API for reading WireGuard private keys |
 | `apps/engine` | WireGuard, ACLs and flow tracking | Receive the TUN file descriptor. Run without host administration privileges |
 | `apps/net-helper` | Limited Netlink and TUN operations | Restrict supporting logic to signature verification, fixed-format IPC and validation of permitted operations |
-| `apps/control` | API, enrollment, distribution and SQLite | Hold neither the owner's private key nor the renewal authority's private key |
+| `apps/control` | Enrollment and distribution APIs, SQLite for the self-hosted service | Hold neither owner nor renewal private keys |
 | `apps/owner`, `apps/renew` | Offline signing and online lease renewal | Use separate binaries, accounts and keys |
 | `crates/policy`, `crates/format` | ACL evaluation, document validation and generation comparison | Keep decision logic in pure functions wherever possible and separate it from network I/O |
 
@@ -366,13 +367,13 @@ Organize the initial release as a Rust workspace. Validate every request that cr
 - Use `forbid(unsafe_code)` by default in project code. Isolate any exceptions needed for OS integration in small modules and document the safety rationale and tests. Audit unsafe code in dependencies as well.
 - Avoid panics and unbounded allocation when processing external input. Test limits are 1 MiB per document and 1,024 ACL rules. Node limits are 256 for v1, 24 for v2, 64 for v3 and 16 for a v3 network with a relay. Reject the entire update and log an error if it exceeds a limit.
 - Assign each service a dedicated UID, restrict write access and drop unnecessary privileges. Check whether the target kernel supports seccomp and Landlock. Disable core dumps for processes that handle private keys.
-- Restrict the local API to Unix sockets. The helper must never accept arbitrary paths, commands, routing table numbers or file descriptors supplied by external callers.
+- Use Unix sockets for privileged helper requests. Never accept arbitrary paths, commands, routing table numbers or file descriptors from callers. Chapter 24 covers the separate loopback console.
 
 ### Release integrity
 
-Choose a prototype package that matches the operating system and CPU architecture. For example, on x86_64 Linux, verify the SHA-256 digest of `nagiori-0.4.0-linux-x86_64.tar.gz` against `nagiori-0.4.0-SHA256SUMS.txt` before extraction.
+[Verify the archive](release.md) before extraction. On x86-64 Linux, compare `nagiori-0.4.1-linux-x86_64.tar.gz` against `nagiori-0.4.1-SHA256SUMS.txt`. The checksum detects file changes. The release lacks a publisher signature.
 
-Pin dependency versions and run cargo-audit, cargo-deny, Clippy and the test suite in CI. Include a software bill of materials (SBOM), checksums and signatures with each release. Keep the update signing key separate from the network owner's key. Verify the signature and minimum allowed version before applying an update.
+CI uses locked dependencies and runs cargo-audit, Clippy and tests. Future releases should add cargo-deny, a software bill of materials and signed artifacts. Use a signing key separate from the owner key. Verify signatures and minimum versions before updating.
 
 ## 13 Acceptance tests and pass criteria
 
@@ -395,7 +396,7 @@ Create the three nodes from Chapter 08 in isolated Linux network namespaces. Set
 
 ### Criteria for a public beta
 
-In addition to these tests, simulate different NAT behaviors, blocked UDP, switching between networks and a relay outage. Confirm that ACLs remain in effect during path changes and that the relay cannot read application plaintext. Record the build identifier, configuration, reproduction steps and observed values for each test.
+Also run the tests in Chapter 33 across NAT types, blocked UDP, network switches and relay outages. Verify that ACLs remain in force and the relay sees no application plaintext. Record build, setup, steps and observations.
 
 ## 14 Performance evaluation and optimization priorities
 
@@ -428,7 +429,7 @@ These estimates predate hardware selection. On 1 GbE in particular, frame and tu
 
 ## 15 Development plan and design review
 
-Prototype v0.4.0 covers phases A and B and part of phase C. Track implementation and acceptance testing separately for automatic key exchange, local approval on nodes, relaying, the management console, and platform-specific connectivity.
+v0.4.1 prototypes features from phases A–C. Chapters 26–27 list the gaps. Evaluate phases B and C against Chapters 13 and 33. Track implementation and acceptance results separately.
 
 ### Completion criteria by phase
 
@@ -518,7 +519,7 @@ In v2, the configuration generation and the pairwise key epoch advance independe
 
 - **Forward secrecy** — An attacker may recover the additional PSK from the recipient's long-term ML-KEM private key and a recorded ciphertext, or from the sender's intermediate key if it still exists for that epoch. There is no guarantee of forward secrecy against quantum attacks.
 - **Revocation delay** — A lease can last up to 24 hours. A node cut off from updates may retain its previous permissions. Maintain independent ways to notify nodes of configuration changes and stop traffic in an emergency.
-- **Scope** — WireGuard keeps its existing handshake. Secret exposure on nodes, traffic metadata, and future management APIs and software update channels require separate safeguards.
+- **Scope** — WireGuard keeps its existing handshake. Protect node secrets, traffic metadata, management APIs and software update channels separately.
 
 ### Further testing
 
@@ -526,7 +527,7 @@ Run the tests in Chapter 13 for both v1 and v2. Before deploying in production, 
 
 ## 19 Enrolling a new v3 network and establishing trust
 
-Selecting `--pq auto` at initialization enables nodes to exchange traffic keys automatically. v3 denotes the document format for this mode. The owner still needs to approve nodes and sign the manifest. Leases still need to be issued and distributed.
+Initialize with `--pq auto` to use v3 automatic key exchange. The owner still approves nodes and signs manifests. After manual enrollment and initial snapshot acceptance, nodes can use [mTLS sync](sync.md) or continue receiving signed files.
 
 ### Participants and signing responsibilities
 
@@ -601,7 +602,7 @@ nagiori approve --state node --snapshot snapshot.json --digest "$DIGEST"
 
 ## 22 NAT traversal and automatic path selection
 
-When both a node at home and a node on the road are behind NAT, provide a relay reachable from both. In v3, pass the relay's IPv4 address and port to `nagiori sign` with `--relay`. Nodes connect to that port over both TCP and UDP.
+Automatic NAT traversal in v0.4.1 requires a relay reachable by both nodes. In v3, pass the relay’s IPv4 address and port to `nagiori sign` with `--relay`. Nodes connect to that port over TCP and UDP. Receiving a connection request does not trigger path discovery.
 
 ### Signed configuration and observed addresses
 
@@ -619,7 +620,7 @@ A relay configuration supports 2–16 nodes and an inner MTU of 576–1,280 byte
 Check the direct path every 2 seconds. It expires 6 seconds after the last successful check. Request a response from the relay every 4 seconds and re-register after 15 seconds without a response. Setting `--relay-only` on a node disables direct candidate exchange and reachability checks and routes all data through the relay.
 
 > **Failure handling**\
-> During a relay outage, a verified direct path remains usable while it continues to respond and the traffic keys and configuration remain valid. Rekeying requires a TCP connection to the relay. Forwarding stops if both paths become unavailable or the keys expire. Environments that block all UDP traffic are out of scope.
+> During a relay outage, a verified direct path remains usable while it responds and the manifest, lease and keys remain valid. Rekeying still requires TCP to the relay. Stop forwarding if both paths fail or any deadline expires. Networks blocking all UDP are unsupported.
 
 ## 23 Relay deployment and operation
 
@@ -677,11 +678,11 @@ At each startup, the console generates a token and passes it to the browser in t
 For example, expanding access to TCP port 22 from administrative nodes to all nodes allows previously blocked connections from ordinary nodes. Review the additional permissions before handing over the draft, even if the number of rules stays the same.
 
 > **Who finalizes changes**\
-> The console cannot sign or approve changes, rewrite private keys, or apply a configuration to the network. The owner reviews the draft again in the CLI and signs a new generation. Follow Chapter 21 for lease issuance by the renewal authority, distribution, and approval on any nodes that require it.
+> The console cannot sign, approve or apply changes or rewrite private keys. The owner reviews the draft in the CLI and signs a new generation. The renewal authority issues a lease and delivers the snapshot by file or [sync](sync.md). Chapter 21 covers local approval.
 
 ## 25 Connecting on Windows and macOS
 
-Windows and macOS use their native virtual network interfaces. Both platforms share the code for WireGuard, signature and expiry checks, ACL enforcement at both ends, and v3 connections with fixed endpoints or a relay. Chapter 09 covers TUN handling on Linux.
+Windows and macOS use their native virtual network interfaces. Both platforms share the code for WireGuard, signature and expiry checks, ACL enforcement at both ends, and v3 connections with fixed endpoints or a relay. Chapter 09 describes the Linux design.
 
 ### Platform setup and cleanup
 
@@ -698,3 +699,171 @@ Windows and macOS use their native virtual network interfaces. Both platforms sh
 
 > **Validation status**\
 > Windows and macOS are build targets. Connectivity, driver behavior, and route restoration still await verification on physical machines. The traffic engine also runs with administrative privileges, so test in an isolated environment where access does not depend on an existing remote management path. Signed installers and persistent services are out of scope.
+
+<a name="gap-list"></a>
+
+## 26 Management and configuration gaps
+
+Rev. 0.5 reviews [v0.4.1 at `d7bd567`](https://github.com/penguin425/nagiori/tree/d7bd56774663d1e066d42ac3345a05a906d890269c14e7e978feea6e6c964e03). The version numbers refer to the design and the software respectively. The right-hand column in Chapters 26–27 defines work still to be accepted.
+
+**0 of 12 complete.** Six gaps have a partial implementation, two have only prerequisites in place and four are unimplemented. Completion requires all listed conditions and the corresponding tests in Chapter 33. The review calls for changes and a repeat assessment.
+
+| ID and priority | Evidence in v0.4.1 | Completion criteria |
+|---|---|---|
+| G01 · P0 Enrollment | **Unimplemented.** Manual key registration and initial acceptance | Consume an invitation once, prove possession of the device keys and obtain independent owner approval. Withhold snapshots and candidates while pending. |
+| G02 · P0 Distribution | **Partial.** Operators renew and publish. Enrolled nodes fetch signed snapshots over mTLS. | Isolate automatic renewal, protect the accepted generation and keep legitimate updates available. Distinguish renewal, revocation and additional access. |
+| G03 · P1 Console | **Partial.** The local console previews ACL changes and exports drafts. | Show enrollment, revocation and effective permissions by role. Distinguish fetched, pending, applied and connected states. |
+| G04 · P1 Tenant isolation | **Unimplemented.** Each network has its own deployment. | Enforce organization, network and role boundaries across data, notifications, caches and audit records. |
+| G05 · P1 Recovery | **Partial.** Signed removals, local generation checks and expiry | Track revocation at each peer. Exercise outages, key loss and restoration without rollback or extending trust. |
+| G06 · P1 Platform assurance | **Partial.** Linux traffic tests and desktop builds with checksums | Demonstrate cleanup and privilege separation on supported systems, authenticate the publisher and resolve significant independent audit findings. |
+
+P0 covers the isolated, relay-free demonstration. P1 is required before operating a multi-tenant service. P2 extends connectivity. These priorities do not authorize production use.
+
+<a name="connection-gaps"></a>
+
+## 27 Connectivity and relay gaps
+
+**A direct data path can still depend on a relay.** In the current NAT mode, the relay supplies observed endpoints and carries end-to-end TLS over TCP for the initial key exchange and every rekey. WireGuard data can move to direct UDP. Fixed endpoints can avoid the relay when a peer is already reachable over TCP.
+
+| ID and priority | Evidence in v0.4.1 | Completion criteria |
+|---|---|---|
+| G07 · P0 Requests | **Partial.** Outbound polls deliver signed requests. Optional WebSockets prompt another poll. | Enforce fair admission, expiry, revocation and replay protection across restarts. A request alone must never authorize traffic. |
+| G08 · P0 NAT traversal | **Prerequisite only.** Peers verify relay-observed IPv4 paths after key exchange. | Without a relay, exchange consented LAN and STUN candidates and confirm two-way UDP reachability on the same socket with bounded traffic. |
+| G09 · P0 Direct rekey | **Prerequisite only.** Fixed and relayed TCP support authenticated v3 rekeying. | Behind two compatible NATs, complete the first exchange and two rekeys directly. After setup, maintain an authorized flow without coordination or STUN until a validity limit applies. |
+| G10 · P1 Path policy | **Partial.** One signed relay, direct checks, fallback and local `--relay-only` | Enforce signed direct-only, relay-allowed and relay-only policies across failure, failover, interface changes and recovery. Explain stops. |
+| G11 · P2 Relay options | **Unimplemented.** The existing relay needs TCP and UDP. | Test opt-in peer, operator and HTTPS relays separately, including UDP outages. Preserve end-to-end protection and path restrictions. |
+| G12 · P2 Addressing and MTU | **Unimplemented.** IPv4 and a configured MTU | Verify IPv6 and path MTU discovery per link. Require explicit permission for PCP, NAT-PMP or UPnP port mapping. |
+
+### Implementation order
+
+Protect distribution and notifications first (G02, G07). Then add enrollment (G01), candidate validation (G08), direct key exchange (G09) and signed path policy (G10). Finish tenant controls, operator tools, recovery, device tests and external review before offering a service. Evaluate each P2 option separately.
+
+## 28 Control services and VPN traffic
+
+### How v0.4.1 works
+
+After manual enrollment, an administrator can distribute files or use [outbound synchronization](sync.md). Each network has a dedicated Worker, D1 database and hostname. The publisher and each node use separate client certificates. The Worker checks the certificate information supplied by the TLS terminator, the enrolled fingerprint and the permitted role. A client-supplied identity header carries no authority.
+
+| API in v0.4.1 | Effect |
+|---|---|
+| `POST /v1/publish` | The publisher submits an owner-signed manifest and a signed lease. The Worker checks structure and consistency. Nodes independently verify both signatures on each document. |
+| `GET /v1/sync` | A member checks for snapshot changes and its own pending requests. The default poll interval is 60 seconds plus jitter. |
+| `GET /v1/snapshot` | A member fetches the signed snapshot. The node processes the current configuration before acting on notifications. |
+| `POST /v1/requests` | An enrolled node submits a signed, expiring connection request. Acceptance gives no guarantee of delivery. |
+| `GET /v1/events` | Optional WebSocket upgrade. A hibernating Durable Object can send a `sync` hint. HTTPS polling continues if hints are lost. |
+
+Polling alone needs no Durable Object. The service can see network membership, public keys, ACLs, request metadata and timing. The owner, renewal authority and nodes keep their private keys. Application data travels between WireGuard peers, directly or via a relay.
+
+### Proposed deployments
+
+Keep offline file delivery available. A self-hosted HTTPS service with SQLite and a hosted service with D1 should enforce the same admission rules. Neither a multi-tenant service nor a general-purpose self-hosted control server ships in v0.4.1.
+
+A separate operator portal could use [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/) and [Access](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/). Keep the local console on loopback. Portal login, API credentials, VPN membership and permission to reach an application are four independent decisions.
+
+## 29 Enrollment, distribution and revocation
+
+### Enrollment proposal
+
+Consume the invitation atomically as in Chapter 04. Bind proof of key possession to the request and network. The owner checks fingerprints independently and approves the new generation. The initial permissions become the device's local baseline only after review. Replacing the device keys requires fresh approval. The current release still requires manual enrollment.
+
+### Current client behavior
+
+| Event | Decision in v0.4.1 |
+|---|---|
+| Publish and fetch | An operator runs `renew` and `publish`. A node uses `sync` or `up --sync-config`. Live sync requires a successful initial fetch. |
+| Unchanged response | Authenticate and check membership before returning 304. The sync ETag covers the snapshot reference and pending requests. A 304 cannot extend a lease or grant access. |
+| New snapshot | Verify signatures, network, generation, hash and validity. Lease-only renewal preserves eligible flows. A new generation resets keys and flows. Stop for review on expanded access. Apply pure revocations without waiting for approval. |
+| Denial or outage | HTTP 401 or 403 on sync or snapshot stops that client and its synchronized VPN. A WebSocket failure alone permits polling. Retry transient failures only within the existing validity limits for forwarding. |
+
+### Required safeguards
+
+Separate the renewal process from distribution credentials and storage. Validate the owner's current generation and bind the lease to its hash. Before committing authoritative state, verify both documents against independently trusted keys or require equivalent evidence from an isolated verifier. Advance the generation, membership and snapshot atomically. Identical submissions must be idempotent. Rejected updates must leave the last valid state and the next legitimate publication usable.
+
+On device loss, disable its API credentials, revoke its certificates, remove the node in a signed generation and stop renewing old state. Track application at each peer. An unreachable peer remains unconfirmed. A polling interval gives no revocation guarantee. A lease lasts at most 24 hours and cannot outlive its manifest.
+
+## 30 Outbound requests and NAT traversal
+
+### What a request does today
+
+A device behind NAT obtains notifications through its own outbound HTTPS connection. The sender signs the network, generation, manifest hash, peer IDs, protocol, port, request ID and timestamps with Ed25519 and ML-DSA-87. Both endpoints check the ACL. The recipient verifies both signatures and records accepted IDs locally. A valid request produces a notification only. It cannot start SSH, open a port or establish a UDP path.
+
+Requests live for at most 180 seconds and expire no later than the sender's lease. A recipient can have 16 pending requests. There is no delivery acknowledgment. Disconnection or a crash can cause a missed notification.
+
+### Requirements before attempting a direct connection
+
+1. **Admit fairly.** Check authorization, signatures and validity before assigning shared capacity, or isolate unverified work. Bound work per sender, recipient and network. Keep capacity available for other authorized senders. Record replay decisions durably through expiry.
+2. **Obtain consent.** Both peers must agree to this attempt under the current signed policy. A future candidate exchange must authenticate the network, generation, manifest, peers, request ID, sequence, endpoints, readiness and expiration. Reject stale or reused information. No candidate API exists today.
+3. **Limit destinations.** Use explicitly allowed LAN addresses or externally observed addresses from [STUN](https://www.rfc-editor.org/rfc/rfc8489). Require evidence tying an address to its claimant. Exclude disallowed ports, the local device, loopback, link-local, multicast, broadcast, VPN ranges and private ranges outside explicit local consent. Discard old candidates on network changes.
+4. **Confirm reachability.** Use the same UDP socket for discovery and direct checks. Bound candidates, retries, time and bytes. Before address validation, avoid response amplification. Verify a fresh challenge in both directions. Keep the result provisional until peer authentication and the final path check in Chapter 31.
+
+A NAT may assign different ports for different destinations. A valid STUN observation can therefore fail for the actual peer. Report the failure and respect the signed path policy.
+
+## 31 Direct key exchange and relay selection
+
+### Proposed exchange on a verified UDP path
+
+UDP reachability says nothing about TCP reachability or peer identity. In today's relay mode the keys used to validate a direct path come from a prior exchange through the relay. G09 must break this dependency without weakening Chapter 20.
+
+[QUIC with TLS 1.3](https://www.rfc-editor.org/rfc/rfc9001) is a candidate for a feasibility study. Adoption requires all of the following.
+
+1. Negotiate only the existing `SecP384r1MLKEM1024` hybrid group. Require mutual Ed25519 authentication against the approved keys and fresh ML-DSA-87 proofs bound to the TLS exporter, manifest hash, both identities and direction. Disable session resumption and 0-RTT.
+2. Derive separate authentication, WireGuard PSK and path validation material. Confirm the authorized peer and generation, then revalidate the actual address pair with the path key. Block application traffic until authentication, ACL, MTU and path checks pass.
+3. Check handshake size, amplification limits, packet separation on the shared socket and support on each OS. Subject every changed address, including connection migration, to the same policy and validation. Disable migration if this cannot be enforced.
+4. Rekey directly while the configuration and lease remain valid. Never extend the previous key on failure. Stop by the earliest applicable deadline, including three intervals from the **start** of the last successful exchange. If the transport cannot meet a requirement, leave G09 open and reject the weaker negotiation.
+
+### Proposed signed policy
+
+| Owner policy | Allowed behavior |
+|---|---|
+| Direct only | No relay registration, key exchange or data via relay. Coordination and STUN may assist discovery. Stop if direct checks fail. |
+| Relay allowed | Prefer direct. Use only approved alternatives in the signed order. Return to direct after revalidation. |
+| Relay only | No exchange of direct candidates or direct probes. Stop if no authorized relay remains. |
+
+Use a new signed document version for policies, relay lists and candidate authentication keys. Reject unknown versions. Keep the existing v3 semantics. Devices may restrict paths locally. Require fresh local consent to add a relay or lift a direct-path ban.
+
+## 32 Operations and service costs
+
+### Security review criteria
+
+The following requirements guide review of the proposed service. The first two concern availability. They give no evidence of bypassing node signatures, membership checks or ACLs. Report sensitive findings through the [private reporting process](../SECURITY.md).
+
+| Priority and area | Evidence required for acceptance |
+|---|---|
+| High · Publication (G02) | Only verified updates can advance authoritative state. Show that a subsequent valid publication succeeds after rejection. |
+| High · Queue fairness (G07) | Invalid work cannot consume other senders' reserved capacity. Measure admission and delivery under load. |
+| High · Candidate safety (G08) | Require consent, destination validation and traffic limits. Record zero transmissions to prohibited destinations and no amplification. |
+| High · Transport change (G09, G10) | Demonstrate cryptographic parity, replay protection and path restrictions across key updates and migration. |
+| Medium–high · Session lifetime (G02, G07) | Bound WebSocket lifetime by certificate validity. Recheck membership and revocation before sending hints and on reconnect. Close on denial and measure revocation delay. |
+| Medium · Replay state (G05, G07) | Preserve expiration and deduplication across restarts and restore. If time or state is uncertain, suspend affected actions until trusted state is re-established. |
+| High · Service readiness (G04, G06) | Prove tenant isolation and recovery on real hosts. Verify publisher signatures independently of checksums and record external audit closure. |
+
+### Isolation and recovery
+
+Derive tenant and network scope from verified identity. Apply it to every operation, cache key, quota and audit entry. Separate viewing, editing, operating and signing roles. Require MFA for sensitive administration. Restore only after reconciling generations and revocations with independent records. Show last sync, actual path and next expiry separately.
+
+A peer relay requires both operator approval and host consent. Restrict it to authenticated peers in the same organization. Explain which addresses, timing and volumes are visible, and cap bandwidth. Under a UDP block, the current relay cannot carry traffic. A future HTTPS relay must preserve end-to-end authentication and carry only protected traffic.
+
+### Budget
+
+At 60-second intervals, 16 nodes make 23,040 polls per day before jitter, including 304 responses. Track Workers requests and CPU, D1 rows read and written, Durable Object activity, reconnections and relay bytes separately. Avoid per-poll writes. Use [current pricing and measured traffic](sync.md) when choosing notifications.
+
+<a name="acceptance-tests"></a>
+
+## 33 Acceptance tests for the proposed design
+
+Keep T01–T10. These additional tests assess v0.4.1 against the proposed requirements. **None has passed in full.** Partial evidence covers only the behavior named below. See the [verification record](verification.md) for prior measurements.
+
+| Test and scope | Evidence today | Required result in an isolated test |
+|---|---|---|
+| T11 · G01 | Not run | Concurrent use of one invitation creates one application. Verify key possession. Disclose no snapshots or candidates before approval. |
+| T12 · G02 | Partial · sync and expiry | Only valid renewal extends a lease. Verify publication continuity, rollback rejection and revocation before 304 on both reads. Denial stops forwarding. |
+| T13 · G07 | Partial · signed requests | Maintain fair service. Replayed, expired, misdirected or altered requests and candidates grant no access and trigger no probes. Revoke an active session and confirm hints stop. |
+| T14 · G08 | Unmet · relay-assisted only | Behind two compatible NATs with no relay, verify two-way UDP on the shared socket. No forbidden traffic or amplification. |
+| T15 · G09 | Unmet · TCP relay needed | Establish without a relay. Stop coordination and STUN. Preserve a flow through two rekeys with zero relay traffic. Reject identity, proof or generation mismatches. Enforce Chapter 31 deadlines. |
+| T16 · G03, G04 | Unmet | Use matching device names in two organizations and vary roles. Prevent cross-tenant access and new traffic before required approvals. |
+| T17 · G05 | Partial · node rollback checks | Restore an older database after revocation. Preserve revocations and replay records. Identify disconnected nodes and stop forwarding at expiry. |
+| T18 · G06 | Partial · Linux and builds | Test crash recovery, route restoration and privilege separation on supported hardware. Verify publisher signatures and close major audit findings. |
+| T19 · G10 | Partial · path switching | Repeat outages and recovery across networks under all three policies. No forbidden paths or ACL changes. |
+| T20 · G11, G12 | Not run | Test peer, operator and HTTPS relays, UDP blocking, IPv6, path MTU and opt-in port mapping separately. Keep encryption and policy intact. Stop safely when unsupported. |
+
+Evaluate P0 with T11–T15, P1 with T16–T19 and each P2 extension with T20. Record the build, generation, link type, path changes and failure reasons. Include failed attempts in direct success rates. Report median and p95 connection time, recovery time and relay bytes.

@@ -13,7 +13,10 @@ CREATE TABLE IF NOT EXISTS clients (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS clients_nodes ON clients (node_id, active);
 
-CREATE TABLE IF NOT EXISTS snapshots (
+-- Deliberately separate from pre-verification data. After migration, publish
+-- the independently checked current snapshot again. Never copy legacy rows.
+CREATE TABLE IF NOT EXISTS verified_snapshots (
+    authority TEXT NOT NULL,
     network TEXT PRIMARY KEY NOT NULL,
     version INTEGER NOT NULL,
     generation INTEGER NOT NULL,
@@ -25,7 +28,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     body TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS notices (
+CREATE TABLE IF NOT EXISTS verified_notices (
     network TEXT NOT NULL,
     generation INTEGER NOT NULL,
     manifest_hash TEXT NOT NULL,
@@ -36,5 +39,6 @@ CREATE TABLE IF NOT EXISTS notices (
     body TEXT NOT NULL,
     PRIMARY KEY (network, sender, id)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS notices_queue ON notices (network, recipient, expires);
-CREATE INDEX IF NOT EXISTS notices_expiry ON notices (network, expires);
+CREATE INDEX IF NOT EXISTS verified_notices_queue ON verified_notices (network, recipient, expires);
+CREATE INDEX IF NOT EXISTS verified_notices_expiry ON verified_notices (network, expires);
+CREATE INDEX IF NOT EXISTS verified_notices_sender ON verified_notices (network, sender, expires);

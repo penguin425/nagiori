@@ -8,6 +8,8 @@ nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes
 
 [Downloads](https://github.com/penguin425/nagiori/releases) · [Verify a release](docs/release.md) · [Security reports](SECURITY.md) · [Design](docs/nagiori-design.md) · [PDF](docs/nagiori-design.pdf) · [Test results](docs/verification.md)
 
+**Upgrading sync from v0.4.1?** That release uses the earlier Worker and D1 schema. Deploying the updated sync service from `main` requires a [migration](docs/sync.md#upgrade-and-recovery). Pin the owner keys, set the minimum generation, apply the schema and republish a verified snapshot before reconnecting nodes.
+
 ## How nagiori compares
 
 In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.

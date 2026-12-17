@@ -1,5 +1,6 @@
-// Structural checks for the distribution service. Only endpoints have the
-// trust anchors to verify signatures and decide whether a change is safe.
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+
 export class Invalid extends Error {
   constructor(status = 400) {
     super();
@@ -40,7 +41,18 @@ export async function readJson(request, limit) {
   try {
     // Preserve the exact UTF-8 document, including formatting, for the ETag.
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used));
-    return { text, data: JSON.parse(text) };
+    const data = JSON.parse(text);
+    // Rust consumes the original bytes. Reject duplicate fields and number
+    // spellings that JSON.parse would silently normalize before verification.
+    // Accept CLI JSON with arbitrary whitespace between tokens.
+    const canonical = JSON.stringify(data);
+    let offset = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === canonical[offset]) offset++;
+      else check(" \t\n\r".includes(text[i]));
+    }
+    check(offset === canonical.length);
+    return { text, data };
   } catch {
     throw new Invalid();
   }
@@ -55,7 +67,28 @@ const epoch = n => Number.isSafeInteger(n) && n >= 0;
 const day = 86400;
 const nodeId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(id);
 
-export async function snapshot(data, network, now) {
+function bytes(hexadecimal) {
+  // Every caller validates the exact length and lowercase hexadecimal first.
+  return Uint8Array.from(hexadecimal.match(/../g), pair => parseInt(pair, 16));
+}
+
+// Match the Rust v3 transcripts, including the original serialized payload.
+// Authenticate the classical proof first and require the PQ proof as well.
+function verify(keys, message, signed) {
+  const body = new TextEncoder().encode(JSON.stringify(message));
+  let valid = false;
+  try {
+    const sig = bytes(signed.signature);
+    valid = ed25519.verify(sig, body, keys.ed, { zip215: false })
+      && !ed25519.Point.fromBytes(sig.subarray(0, 32), false).isSmallOrder()
+      && ml_dsa87.verify(bytes(signed.pq_signature), body, keys.pq);
+  } catch {
+    // Invalid encodings or points must not advance state.
+  }
+  check(valid, 403);
+}
+
+export async function snapshot(data, network, now, owner) {
   fields(data, ["manifest", "lease"]);
   const { manifest: m, lease: l } = data;
   check(m && m.version === 3);
@@ -70,21 +103,29 @@ export async function snapshot(data, network, now) {
   check(typeof m.payload === "string" && m.payload.length > 0);
   check(hex(m.renew_pub, 64) && hex(m.signature, 128) && hex(l.signature, 128));
   check(hex(l.manifest_hash, 64));
-  // Mirrors Manifest::message in crates/trust. This binds the lease to its
-  // manifest for conflict detection, without authenticating either signature.
   check(hex(m.renew_pq, 5184) && hex(m.pq_signature, 9254) && hex(l.pq_signature, 9254));
   const message = ["mesh-vpn/manifest/ed25519+ml-dsa-87", m.version, network,
     m.generation, m.issued, m.expires, m.renew_pub, m.renew_pq, m.payload];
   check(await sha256(JSON.stringify(message)) === l.manifest_hash);
-  let nodes;
+  check(m.generation >= owner.floor, 409);
+  verify(owner, message, m);
+  const renewal = { ed: bytes(m.renew_pub), pq: bytes(m.renew_pq) };
+  check(!owner.ed.every((b, i) => b === renewal.ed[i])
+    && !owner.pq.every((b, i) => b === renewal.pq[i]));
+  verify(renewal, ["mesh-vpn/lease/ed25519+ml-dsa-87", l.version, network,
+    l.generation, l.manifest_hash, l.issued, l.expires], l);
+  let config;
   try {
-    nodes = JSON.parse(m.payload)?.network?.nodes;
+    config = JSON.parse(m.payload);
   } catch {
     throw new Invalid();
   }
+  check(config?.suite === "mesh-vpn/v3/tls13-secp384r1mlkem1024-ed25519-mldsa87");
+  const nodes = config.network?.nodes;
   check(Array.isArray(nodes) && nodes.length >= 2 && nodes.length <= 64);
   const ids = nodes.map(node => node?.id);
   check(ids.every(nodeId) && new Set(ids).size === ids.length);
+  check(nodes.every(node => hex(node.auth_key, 64 + 5184)));
   return JSON.stringify(ids);
 }
 
@@ -99,4 +140,20 @@ export function notice(n, network, sender, now) {
   check(hex(n.id, 32) && hex(n.signature, 128) && hex(n.pq_signature, 9254));
   check(epoch(n.issued) && epoch(n.expires) && n.issued <= now && now < n.expires);
   check(n.expires - n.issued <= 180);
+}
+
+// Only use the key from the corresponding verified, owner-signed snapshot.
+// The storage transaction rechecks the snapshot ETag after verification.
+export function verifyNotice(n, snapshotBody) {
+  const { manifest, lease } = JSON.parse(snapshotBody);
+  check(n.generation === lease.generation && n.manifest_hash === lease.manifest_hash, 409);
+  check(n.issued >= manifest.issued && n.expires <= lease.expires);
+  const { nodes } = JSON.parse(manifest.payload).network;
+  const sender = nodes.find(node => node.id === n.sender);
+  check(sender && nodes.some(node => node.id === n.recipient), 403);
+  check(hex(sender.auth_key, 64 + 5184));
+  const key = bytes(sender.auth_key);
+  verify({ ed: key.subarray(0, 32), pq: key.subarray(32) },
+    ["nagiori/v3/connection-request/ed25519+ml-dsa-87", n.network, n.generation,
+      n.manifest_hash, n.sender, n.recipient, n.protocol, n.port, n.id, n.issued, n.expires], n);
 }

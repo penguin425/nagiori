@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { fixture, ownerPin, signLease, signNotice } from "./fixtures.js";
 import worker from "../src/worker.js";
 import { NetworkEvents } from "../src/ws.js";
 
@@ -48,14 +49,14 @@ function setup(t) {
       }
     },
   };
-  const env = { DB, NETWORK_ID: "lab" };
+  const env = { DB, NETWORK_ID: "lab", OWNER_KEYS: ownerPin, MIN_GENERATION: 1 };
   function call(cert, route, body, headers, tls = {}) {
     const req = new Request("https://example.invalid/v1/" + route, {
       method: body === undefined ? "GET" : "POST", headers, body,
     });
     req.cf = { tlsClientAuth: {
       certVerified: "SUCCESS", certPresented: "1", certRevoked: "0",
-      certFingerprintSHA256: cert, ...tls,
+      certFingerprintSHA256: cert, certNotAfter: new Date(Date.now() + 3600000).toUTCString(), ...tls,
     } };
     return worker.fetch(req, env, { waitUntil() {} });
   }
@@ -64,24 +65,6 @@ function setup(t) {
     publish: obj => call(publisher, "publish", JSON.stringify(obj)),
     send: item => call(admin, "requests", JSON.stringify(item)),
   };
-}
-
-function fixture(generation = 2, ids = ["admin", "server"]) {
-  const issued = now() - 60, expires = issued + 3600;
-  const signature = "d".repeat(128), pq_signature = "e".repeat(9254);
-  const common = { version: 3, network: "lab", generation, issued, expires, signature, pq_signature };
-  const renew_pub = "2".repeat(64), renew_pq = "3".repeat(5184);
-  const payload = JSON.stringify({ network: { nodes: ids.map(id => ({ id })) } });
-  const manifest = { ...common, renew_pub, renew_pq, payload };
-  const manifest_hash = hash(JSON.stringify(["mesh-vpn/manifest/ed25519+ml-dsa-87",
-    3, "lab", generation, issued, expires, renew_pub, renew_pq, payload]));
-  const lease = { ...common, manifest_hash, issued: issued + 10, expires: expires - 1800 };
-  const item = {
-    network: "lab", generation, manifest_hash, sender: "admin", recipient: "server",
-    protocol: "tcp", port: 22, id: "0".repeat(32), issued, expires: issued + 180,
-    signature, pq_signature,
-  };
-  return { document: { manifest, lease }, item };
 }
 
 test("HTTPS and verified, active certificates only; header cannot override identity", async t => {
@@ -126,15 +109,15 @@ test("D1 rejects generation rollback, manifest forks and stale or conflicting le
   const fork = structuredClone(doc);
   fork.manifest.payload = fixture(2, ["admin", "other"]).document.manifest.payload;
   assert.equal((await publish(fork)).status, 400);
-  const m = fork.manifest;
-  fork.lease.manifest_hash = hash(JSON.stringify(["mesh-vpn/manifest/ed25519+ml-dsa-87",
-    3, "lab", 2, m.issued, m.expires, m.renew_pub, m.renew_pq, m.payload]));
-  assert.equal((await publish(fork)).status, 409);
+  assert.equal((await publish(fixture(2, ["admin", "other"]).document)).status, 409);
   doc.lease.expires += 1;
+  signLease(doc.lease);
   assert.equal((await publish(doc)).status, 409);
   doc.lease.issued += 1;
+  signLease(doc.lease);
   assert.equal((await publish(doc)).status, 204);
   doc.lease.issued -= 2;
+  signLease(doc.lease);
   assert.equal((await publish(doc)).status, 409);
   assert.equal((await publish(fixture(3).document)).status, 204);
 });
@@ -174,17 +157,17 @@ test("bounded queue deduplicates, isolates recipients and retires expired or sup
   const { document, item } = fixture();
   await publish(document);
   const read = async cert => (await (await call(cert, "sync")).json()).requests;
-  for (let i = 0; i < 16; i++) {
-    assert.equal((await send({ ...item, id: i.toString(16).repeat(32) })).status, 204);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await send(i ? signNotice({ ...item, id: i.toString(16).repeat(32) }) : item)).status, 204);
   }
   assert.equal((await send(item)).status, 204);
-  assert.equal((await send({ ...item, port: 443 })).status, 409);
-  const extra = { ...item, id: "01".repeat(16) };
+  assert.equal((await send(signNotice({ ...item, port: 443 }))).status, 409);
+  const extra = signNotice({ ...item, id: "01".repeat(16) });
   assert.equal((await send(extra)).status, 429);
-  assert.equal((await read(server)).length, 16);
+  assert.equal((await read(server)).length, 4);
   assert.deepEqual(await read(admin), []);
-  sql.prepare("UPDATE notices SET expires=0 WHERE id=?").run(item.id);
-  assert.equal((await read(server)).length, 15);
+  sql.prepare("UPDATE verified_notices SET expires=0 WHERE id=?").run(item.id);
+  assert.equal((await read(server)).length, 3);
   assert.equal((await send(extra)).status, 204);
   sql.exec("UPDATE clients SET active=0 WHERE node_id='admin'");
   assert.deepEqual(await read(server), []);
@@ -199,7 +182,7 @@ test("hibernating sockets receive only sync and are rechecked before delivery", 
   const actions = [];
   function peer(node, fingerprint) {
     return {
-      deserializeAttachment: () => ({ node, fingerprint }),
+      deserializeAttachment: () => ({ node, fingerprint, deadline: Date.now()+60000 }),
       send: text => actions.push([node, text]),
       close: code => actions.push([node, code]),
     };
@@ -246,7 +229,7 @@ test("one conditional sync tracks snapshot, request, expiry, and certificate rev
   sql.exec("UPDATE clients SET active=0 WHERE node_id='admin'");
   assert.equal((await poll(etag)).headers.get("etag"), base);
   sql.exec("UPDATE clients SET active=1 WHERE node_id='admin'");
-  sql.exec("UPDATE notices SET expires=0");
+  sql.exec("UPDATE verified_notices SET expires=0");
   assert.equal((await poll(etag)).headers.get("etag"), base);
   assert.equal((await publish(fixture(3).document)).status, 204);
   const newer = await poll(base);
@@ -281,7 +264,7 @@ test("removing a member denies conditional reads, sockets and requests despite a
   assert.equal((await send(newer.item)).status, 403);
   const reverse = { ...newer.item, sender: "server", recipient: "admin" };
   assert.equal((await call(server, "requests", JSON.stringify(reverse))).status, 403);
-  assert.equal(sql.prepare("SELECT count(*) AS n FROM notices").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM verified_notices").get().n, 0);
 });
 
 test("polling is read-only, hourly cleanup deletes only expired notices", async t => {
@@ -289,11 +272,130 @@ test("polling is read-only, hourly cleanup deletes only expired notices", async 
   const { document, item } = fixture();
   assert.equal((await publish(document)).status, 204);
   assert.equal((await send(item)).status, 204);
-  assert.equal((await send({ ...item, id: "2".repeat(32) })).status, 204);
-  sql.prepare("UPDATE notices SET expires=0 WHERE id=?").run(item.id);
-  const rows = () => sql.prepare("SELECT count(*) AS n FROM notices").get().n;
+  assert.equal((await send(signNotice({ ...item, id: "2".repeat(32) }))).status, 204);
+  sql.prepare("UPDATE verified_notices SET expires=0 WHERE id=?").run(item.id);
+  const rows = () => sql.prepare("SELECT count(*) AS n FROM verified_notices").get().n;
   assert.equal((await (await call(server, "sync")).json()).requests.length, 1);
   assert.equal(rows(), 2);
   await worker.scheduled({}, env);
   assert.equal(rows(), 1);
+});
+
+function alter(hex) {
+  return (hex[0] === "0" ? "1" : "0") + hex.slice(1);
+}
+
+test("both signatures on both documents are required before changing any state", async t => {
+  const { publish, call, send } = setup(t);
+  const { document, item } = fixture();
+  assert.equal((await publish(document)).status, 204);
+  assert.equal((await send(item)).status, 204);
+  const next = fixture(4).document;
+  for (const part of ["manifest", "lease"]) {
+    for (const proof of ["signature", "pq_signature"]) {
+      const invalid = structuredClone(next);
+      invalid[part][proof] = alter(invalid[part][proof]);
+      assert.equal((await publish(invalid)).status, 403);
+    }
+  }
+  const raw = JSON.stringify(next);
+  for (const changed of ['"version":3,"version":3', '"version":3.0']) {
+    assert.equal((await call(publisher, "publish", raw.replace('"version":3', changed))).status, 400);
+  }
+  assert.deepEqual(await (await call(server, "snapshot")).json(), document);
+  assert.deepEqual((await (await call(server, "sync")).json()).requests, [item]);
+  assert.equal((await publish(fixture(3).document)).status, 204);
+});
+
+test("legacy data is ignored and the independent owner and generation govern every read", async t => {
+  const { env, sql, publish, call } = setup(t);
+  sql.exec("CREATE TABLE snapshots(network TEXT, generation INTEGER); INSERT INTO snapshots VALUES('lab', 10)");
+  const { document } = fixture();
+  assert.equal((await call(admin, "snapshot")).status, 404);
+  for (const pin of [undefined, "", "!".repeat(3500)]) {
+    env.OWNER_KEYS = pin;
+    assert.equal((await publish(document)).status, 503);
+  }
+  env.OWNER_KEYS = ownerPin;
+  assert.equal((await publish(document)).status, 204);
+  const headers = { "If-None-Match": (await call(admin, "snapshot")).headers.get("etag") };
+  env.OWNER_KEYS = Buffer.alloc(2624, 1).toString("base64");
+  assert.equal((await publish(document)).status, 403);
+  assert.equal((await call(admin, "snapshot", undefined, headers)).status, 403);
+  env.OWNER_KEYS = ownerPin;
+  env.MIN_GENERATION = 0;
+  assert.equal((await call(admin, "sync")).status, 503);
+  env.MIN_GENERATION = 3;
+  assert.equal((await call(admin, "snapshot", undefined, headers)).status, 403);
+  assert.equal((await call(admin, "sync")).status, 403);
+  assert.equal((await publish(document)).status, 409);
+  const current = fixture(3).document;
+  assert.equal((await publish(current)).status, 204);
+  assert.equal((await call(admin, "sync")).status, 200);
+  sql.exec("UPDATE verified_snapshots SET network='another'");
+  assert.equal((await publish(current)).status, 409);
+  assert.equal((await call(admin, "sync")).status, 404);
+});
+
+test("only a request authenticated by the enrolled sender consumes capacity", async t => {
+  const { publish, call, send, sql } = setup(t);
+  const { document, item } = fixture(2, ["admin", "server", "other"]);
+  const other = "d".repeat(64);
+  sql.prepare("INSERT INTO clients(fingerprint,role,node_id) VALUES (?,'node','other')").run(other);
+  assert.equal((await publish(document)).status, 204);
+  const second = signNotice({ ...item, sender: "other" });
+  for (const proof of ["signature", "pq_signature"]) {
+    assert.equal((await send({ ...item, [proof]: alter(item[proof]) })).status, 403);
+    assert.equal((await send({ ...item, [proof]: second[proof] })).status, 403);
+  }
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM verified_notices").get().n, 0);
+  for (let i = 0; i <= 4; i++) {
+    const signed = signNotice({ ...item, id: String(i).repeat(32) });
+    assert.equal((await send(signed)).status, i === 4 ? 429 : 204);
+  }
+  assert.equal((await call(other, "requests", JSON.stringify(second))).status, 204);
+  const { requests } = await (await call(server, "sync")).json();
+  assert.equal(requests.length, 5);
+  assert.deepEqual(requests.find(n => n.sender === "other"), second);
+});
+
+test("same-generation renewal retains only requests within the signed lease", async t => {
+  const { publish, send, call } = setup(t);
+  const { document, item } = fixture();
+  assert.equal((await publish(document)).status, 204);
+  const short = signNotice({ ...item, id: "1".repeat(32), expires: now() + 30 });
+  assert.equal((await send(item)).status, 204);
+  assert.equal((await send(short)).status, 204);
+  document.lease.expires = short.expires;
+  document.lease.issued++;
+  signLease(document.lease);
+  assert.equal((await publish(document)).status, 204);
+  assert.equal((await send(item)).status, 400);
+  assert.deepEqual((await (await call(server, "sync")).json()).requests, [short]);
+});
+
+test("only edge certificate data can set the WebSocket identity and deadline", async t => {
+  const { publish, call, env } = setup(t);
+  assert.equal((await publish(fixture().document)).status, 204);
+  const connections = [];
+  env.EVENTS = {
+    idFromName: id => id,
+    get: () => ({ fetch: async (_, { headers }) => {
+      connections.push(headers);
+      return new Response(null, { status: 204 });
+    } }),
+  };
+  const forged = {
+    Upgrade: "websocket", "X-Node": "server", "X-Fingerprint": server,
+    "X-Session-Deadline": String(Date.now() + 3600000),
+  };
+  for (const certNotAfter of ["", new Date(0).toUTCString()]) {
+    assert.equal((await call(admin, "events", undefined, forged, { certNotAfter })).status, 403);
+  }
+  const certNotAfter = new Date(Date.now() + 45000).toUTCString();
+  assert.equal((await call(admin, "events", undefined, forged, { certNotAfter })).status, 204);
+  assert.deepEqual(connections, [{
+    Upgrade: "websocket", "X-Node": "admin", "X-Fingerprint": admin,
+    "X-Session-Deadline": String(Date.parse(certNotAfter)),
+  }]);
 });

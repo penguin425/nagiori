@@ -24,11 +24,35 @@ To test the release process without publishing, open **Actions → CI and releas
 
 Publication stops if the tag and version disagree, a check fails, an archive is missing, or the tag moves or disappears during the build. Moving a tag cannot update an existing release. For a temporary failure, inspect any draft left by the interrupted run before retrying in Actions. Use a new version to correct a published release.
 
-Only the publish job has write access to the repository. The rules protecting `main` do not cover tags. To restrict who can release, use GitHub rulesets to limit creation, updates and deletion of `v*` tags.
+Only the tag publish job has write access. After verifying the four build artifacts, it uses GitHub Actions OIDC and Sigstore to sign a build provenance attestation for the four archives and their checksum file. GitHub stores the attestation in the repository. If signing fails, publication stops. The job never checks out or runs project code.
+
+The rules protecting `main` do not cover tags. Restrict creation, updates and deletion of `v*` tags with GitHub rulesets. An attestation identifies the workflow and source commit. It cannot establish that the code was reviewed or is safe.
 
 ## Verify a download
 
-Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release. The examples use version `0.4.1`.
+Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release.
+
+### Verify the publisher
+
+For tags published by the updated workflow, use a current [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) with the verification flags below. In a shell, set `VERSION` to the release number without `v`, `ARCHIVE` to the downloaded archive filename and `COMMIT` to the full approved commit ID obtained independently from a trusted source. Use the commit itself even for an annotated tag.
+
+```sh
+(
+  set -eu
+  for file in "${ARCHIVE:?}" "nagiori-${VERSION:?}-SHA256SUMS.txt"; do
+    gh attestation verify "$file" --repo penguin425/nagiori \
+      --signer-workflow penguin425/nagiori/.github/workflows/ci.yml \
+      --source-ref "refs/tags/v$VERSION" --source-digest "${COMMIT:?}" \
+      --deny-self-hosted-runners
+  done
+)
+```
+
+Stop if either verification fails. OS installers and GitHub's automatically generated source archives fall outside the attestation. **v0.4.1 predates attestation support.** No attestations were added retroactively. Its checksums alone cannot authenticate the publisher.
+
+### Check the SHA-256 digest
+
+The filename examples use v0.4.1. Substitute your downloaded version.
 
 | Platform | Archive |
 |---|---|
@@ -43,7 +67,7 @@ On Linux, run the following command in your download directory. It checks the ar
 sha256sum --check --ignore-missing nagiori-0.4.1-SHA256SUMS.txt
 ```
 
-On macOS, use `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.** SHA-256 checks file integrity. The release includes no publisher signature.
+On macOS, use `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.**
 
 ### Archive contents
 

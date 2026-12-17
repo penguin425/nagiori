@@ -21,10 +21,13 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Test the Worker with in-memory SQLite
-        run: node control/test/worker.test.js
+        working-directory: control
+        run: |
+          npm ci --ignore-scripts
+          npm test
       - name: Build and test the sync client
         run: |
           cargo build --locked --features openssl/vendored
           cargo test --locked --features openssl/vendored --bin nagiori sync::
       - name: Test HTTPS and WebSocket delivery on loopback
-        run: python3 -B -u tests/notification_sync.py target/debug/nagiori
+        run: python3 -B -u tests/notification_sync.py target/debug/nagiori --worker

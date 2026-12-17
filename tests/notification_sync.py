@@ -167,7 +167,7 @@ def wait_for(description, condition, timeout=4):
         time.sleep(0.03)
 
 
-def exercise(binary, root, service):
+def exercise(binary, root, service, worker_check=False):
     lab = root / "lab"
     ws = service.config(root, "websocket")
     poll = service.config(root, "poll")
@@ -240,6 +240,16 @@ def exercise(binary, root, service):
         assert sender.poll() is None
     hint, = service.posted
     assert (hint["sender"], hint["recipient"], hint["port"]) == ("admin", "server", 22)
+    if worker_check:
+        control = Path(__file__).resolve().parents[1] / "control"
+        owner = status("owner")
+        public = root / "owner-public.json"
+        public.write_text(json.dumps({k: owner[k] for k in ("public_key", "pq_public_key")}))
+        pin = subprocess.check_output(["node", control / "tools/owner-pin.js", public],
+                                      timeout=10, text=True).strip()
+        payload = {"pin": pin, "raw": first.decode(), "request": hint}
+        subprocess.run(["node", control / "test/interop.js"], input=json.dumps(payload),
+                       timeout=10, text=True, check=True)
     service.fetches.clear()
 
     def snapshot_fetches():
@@ -341,12 +351,13 @@ def exercise(binary, root, service):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
+    parser.add_argument("--worker", action="store_true", help="also check Worker signature interoperability")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, Service(Path(tmp)) as service:
         worker = threading.Thread(target=service.serve_forever, daemon=True)
         worker.start()
         try:
-            exercise(args.binary, Path(tmp), service)
+            exercise(args.binary, Path(tmp), service, args.worker)
         finally:
             if service.events:
                 service.events.put(False)

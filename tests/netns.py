@@ -2,7 +2,8 @@
 """Run as a non-root user, from the workspace, on Linux with Python >= 3.12.
 
     unshare --user --map-current-user --keep-caps --net -- \
-        python3 tests/netns.py target/debug/nagiori [--pq | --auto [--outage] | --guard]
+        python3 tests/netns.py target/debug/nagiori [--pq | --auto [--outage] | --guard] \
+            [--path-policy direct-only]
 
 Creates an isolated bridge and three private network namespaces. It does not use
 named namespaces, modify existing links or routes, or need an external peer.
@@ -57,7 +58,7 @@ def routes():
     return subprocess.check_output(["ip", "-4", "-j", "route", "show", "table", "all"], timeout=5)
 
 
-def preflight(nagiori, lab, ns):
+def preflight(nagiori, lab, ns, *, direct_only=False):
     """Check plan and conflict refusal before creating TUNs."""
     switch(ns["admin"])
     before = routes()
@@ -68,6 +69,13 @@ def preflight(nagiori, lab, ns):
         raise RuntimeError("unexpected dry-run plan")
     if routes() != before:
         raise RuntimeError("dry-run modified routes")
+    if direct_only:
+        # Reach the signed policy check, not just the CLI's ticket requirement.
+        denied = subprocess.run([*cmd, "--ticket", lab / "admin.ticket", "--relay-only"],
+                                capture_output=True, timeout=10)
+        if denied.returncode != 1 or b"require a signed relay" not in denied.stderr or routes() != before:
+            raise RuntimeError("local relay-only override was not cleanly rejected")
+        print("PASS   signed direct-only policy rejected a relay override", flush=True)
     ip("route", "add", "10.250.0.3/32", "dev", "eth0")
     conflict = routes()
     denied = subprocess.run(cmd, capture_output=True, timeout=10)
@@ -251,9 +259,13 @@ def key_serials(lab, generation):
     return serials
 
 
-def wait_keys(lab, engines, generation, after=None):
+def auto_payload(lab):
     snapshot = json.loads((lab / "snapshot.json").read_bytes())
-    payload = json.loads(snapshot["manifest"]["payload"])
+    return json.loads(snapshot["manifest"]["payload"])
+
+
+def wait_keys(lab, engines, generation, after=None):
+    payload = auto_payload(lab)
     if payload["rekey_seconds"] != REKEY_SECONDS or "batches" in payload:
         raise RuntimeError("unexpected signed auto profile")
     deadline = time.monotonic() + 12
@@ -320,6 +332,10 @@ def issue_snapshot(nagiori, lab, config, generation, ttl, *, profile, offers="of
         extra += ["--renew-pq-key", renewal["pq_public_key"]]
         extra += (["--rekey-seconds", str(REKEY_SECONDS)] if profile == "auto"
                   else ["--offers", lab / offers])
+    # Keep the signed transport policy when updating only the ACL or lease.
+    policy = auto_payload(lab).get("path_policy") if profile == "auto" else None
+    if policy:
+        extra += ["--path-policy", policy]
     next_config = lab / "next.json"
     next_config.write_text(json.dumps(config), encoding="utf-8")
     manifest = lab / "manifest.json"
@@ -328,6 +344,10 @@ def issue_snapshot(nagiori, lab, config, generation, ttl, *, profile, offers="of
                     "--out", manifest], check=True, timeout=10)
     subprocess.run([*SET_PRIV, nagiori, "renew", "--state", lab / "renew", "--manifest", manifest,
                     "--ttl", str(ttl), "--out", lab / "snapshot.json"], check=True, timeout=10)
+    if policy:
+        payload = auto_payload(lab)
+        if payload.get("payload_version") != 4 or payload.get("path_policy") != policy or "relay" in payload:
+            raise RuntimeError(f"generation {generation} lost the signed direct-only policy")
 
 
 def publish(nagiori, lab, engines, config, generation, ttl=86400, *, profile, offers="offers"):
@@ -535,7 +555,7 @@ def verify_guard(active, nagiori, lab, ns, initial):
     print("PASS   new access works after both affected nodes restart", flush=True)
 
 
-def run(nagiori, profile="disabled", outage=False, guard=False):
+def run(nagiori, profile="disabled", outage=False, guard=False, policy=None):
     if os.geteuid() == 0:
         raise RuntimeError("run unshare as a normal user with --map-current-user")
     auto = profile == "auto"
@@ -545,17 +565,22 @@ def run(nagiori, profile="disabled", outage=False, guard=False):
         extra = ["--pq", profile] if profile != "disabled" else []
         if auto:
             extra += ["--rekey-seconds", str(REKEY_SECONDS)]
+        if policy:
+            extra += ["--path-policy", policy]
         subprocess.run([*SET_PRIV, nagiori, "demo", "--dir", lab, "--underlay", "192.0.2.0", *extra],
                        check=True, timeout=20)
         for name in NODES:
             info = status(nagiori, lab, name)
             if info["pq"] != profile or (auto and info["rekey_seconds"] != REKEY_SECONDS):
                 raise RuntimeError(f"{name}: unexpected security profile")
+            if policy and (info["payload_version"] != 4 or info["path_policy"] != policy
+                           or info["relay"] is not None or not info["local_policy_accepted"]):
+                raise RuntimeError(f"{name}: expected locally approved signed {policy} policy")
         initial = {}
         for name, fd in ns.items():
             switch(fd)
             initial[name] = routes()
-        preflight(nagiori, lab, ns)
+        preflight(nagiori, lab, ns, direct_only=policy == "direct-only")
         rotation = None
         if profile != "disabled":
             reject_downgrades(nagiori, lab, 3 if auto else 2)
@@ -597,6 +622,8 @@ if __name__ == "__main__":
                           help="require v2 hybrid credentials on all peers")
     profiles.add_argument("--auto", dest="profile", action="store_const", const="auto",
                           help="exercise v3 automatic rekeying every 5 seconds")
+    parser.add_argument("--path-policy", choices=("direct-only",),
+                        help="sign payload v4 for all generations (requires --auto or --guard)")
     parser.set_defaults(profile="disabled")
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument("--outage", action="store_true",
@@ -610,4 +637,7 @@ if __name__ == "__main__":
         args.profile = "auto"
     if args.outage and args.profile != "auto":
         parser.error("--outage requires --auto")
-    run(args.nagiori.resolve(strict=True), profile=args.profile, outage=args.outage, guard=args.guard)
+    if args.path_policy and args.profile != "auto":
+        parser.error("--path-policy requires --auto or --guard")
+    run(args.nagiori.resolve(strict=True), profile=args.profile, outage=args.outage, guard=args.guard,
+        policy=args.path_policy)

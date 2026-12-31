@@ -42,30 +42,101 @@ export async function readJson(request, limit) {
     // Preserve the exact UTF-8 document, including formatting, for the ETag.
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used));
     const data = JSON.parse(text);
-    // Rust consumes the original bytes. Reject duplicate fields and number
-    // spellings that JSON.parse would silently normalize before verification.
-    // Accept CLI JSON with arbitrary whitespace between tokens.
-    const canonical = JSON.stringify(data);
-    let offset = 0;
-    for (let i = 0; i < text.length; i++) {
-      if (text[i] === canonical[offset]) offset++;
-      else check(" \t\n\r".includes(text[i]));
-    }
-    check(offset === canonical.length);
+    checkJsonSpelling(text, data);
     return { text, data };
   } catch {
     throw new Invalid();
   }
 }
 
-function fields(value, keys) {
+// Use canonical JSON for a spelling check only. The signed payload, the
+// persisted snapshot and their hashes always use the original input bytes.
+function checkJsonSpelling(text, data) {
+  // Rust consumes the original bytes. Reject duplicate fields and number
+  // spellings that JSON.parse would silently normalize before verification.
+  // Accept CLI JSON with arbitrary whitespace between tokens.
+  const canonical = JSON.stringify(data);
+  let offset = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === canonical[offset]) offset++;
+    else check(" \t\n\r".includes(text[i]));
+  }
+  check(offset === canonical.length);
+}
+
+export function fields(value, keys) {
   check(value && typeof value === "object" && !Array.isArray(value));
   check(Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k)));
 }
 
-const epoch = n => Number.isSafeInteger(n) && n >= 0;
+export const epoch = n => Number.isSafeInteger(n) && n >= 0;
 const day = 86400;
-const nodeId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(id);
+export const nodeId = id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(id);
+
+function ipv4(value) {
+  const parts = value.split(".");
+  check(parts.length === 4 && parts.every(octet =>
+    /^(0|[1-9][0-9]{0,2})$/.test(octet) && Number(octet) < 256));
+  return parts.map(Number);
+}
+
+const ipNumber = octets => octets.reduce((ip, n) => ip * 256 + n, 0);
+
+function validatePaths(config) {
+  const { network, path_policy: mode, rekey_seconds: interval } = config;
+  const direct = mode === "direct-only";
+  const peerRelay = config.payload_version === 5;
+  check(config.payload_version === 4 || peerRelay);
+  check(direct || ["relay-allowed", "relay-only", "adaptive"].includes(mode));
+  const keys = ["suite", "network", "rekey_seconds", "payload_version", "path_policy"];
+  if (!direct) keys.push("relay");
+  if (peerRelay) keys.push("peer_relay");
+  fields(config, keys);
+  check(Number.isInteger(interval) && interval >= 5 && interval <= 3600);
+
+  fields(network, ["cidr", "mtu", "nodes", "policy"]);
+  check(Number.isInteger(network.mtu) && network.mtu >= 576 && network.mtu <= (direct ? 9000 : 1280));
+  check(Array.isArray(network.nodes) && network.nodes.length <= (direct ? 64 : 16));
+  if (peerRelay) {
+    // Both hops require direct peer authentication. The ordinary relay
+    // remains mandatory for rendezvous and as the final fallback.
+    check(mode === "relay-allowed" || mode === "adaptive");
+    fields(config.peer_relay, ["node", "bytes_per_second"]);
+    const { node, bytes_per_second: limit } = config.peer_relay;
+    check(network.nodes.length >= 3 && nodeId(node) && network.nodes.some(n => n.id === node));
+    check(Number.isInteger(limit) && limit >= 8192 && limit <= 16777216);
+  }
+  const cidr = typeof network.cidr === "string" && /^([0-9.]{7,15})\/(0|[1-9][0-9]?)$/.exec(network.cidr);
+  check(cidr && Number(cidr[2]) <= 32);
+  const start = ipNumber(ipv4(cidr[1]));
+  const size = 2 ** (32 - Number(cidr[2]));
+  check(start % size === 0);
+
+  // Check canonical, distinct IPv4 endpoints outside the overlay. Never let
+  // a URL parser interpret shortened, hexadecimal or octal address forms.
+  const sockets = new Set();
+  function endpoint(value) {
+    const match = typeof value === "string" && /^([0-9.]{7,15}):([1-9][0-9]{0,4})$/.exec(value);
+    check(match && Number(match[2]) <= 65535 && !sockets.has(value));
+    sockets.add(value);
+    const octets = ipv4(match[1]);
+    const [a, b] = octets, ip = ipNumber(octets);
+    check(a > 0 && a < 224 && !(a === 169 && b === 254));
+    check(ip < start || ip >= start + size);
+    return octets;
+  }
+
+  for (const node of network.nodes) {
+    fields(node, ["id", "ip", "groups", "public_key", "endpoint", "auth_key"]);
+    endpoint(node.endpoint);
+  }
+  if (!direct) {
+    // The signed relay also has to pass the MSP1 address scope check.
+    const [a, b, c, d] = endpoint(config.relay);
+    check(d !== 255 && !(a === 198 && (b === 18 || b === 19))
+      && !(a === 192 && ((b === 0 && c === 0) || (b === 88 && c === 99))));
+  }
+}
 
 // Mirror the v3 rule shape and first-match decision in crates/policy.
 // A malformed deny rule must never be skipped in favor of a later allow.
@@ -102,14 +173,14 @@ function permits(policy, sender, recipient, request) {
   return rule?.action === "allow";
 }
 
-function bytes(hexadecimal) {
+export function bytes(hexadecimal) {
   // Every caller validates the exact length and lowercase hexadecimal first.
   return Uint8Array.from(hexadecimal.match(/../g), pair => parseInt(pair, 16));
 }
 
 // Match the Rust v3 transcripts, including the original serialized payload.
 // Authenticate the classical proof first and require the PQ proof as well.
-function verify(keys, message, signed) {
+export function verify(keys, message, signed) {
   const body = new TextEncoder().encode(JSON.stringify(message));
   let valid = false;
   try {
@@ -152,6 +223,10 @@ export async function snapshot(data, network, now, owner) {
   let config;
   try {
     config = JSON.parse(m.payload);
+    if (["payload_version", "path_policy", "peer_relay"].some(key => Object.hasOwn(config, key))) {
+      checkJsonSpelling(m.payload, config);
+      validatePaths(config);
+    }
   } catch {
     throw new Invalid();
   }

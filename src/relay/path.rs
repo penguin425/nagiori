@@ -1,11 +1,21 @@
 //! UDP rendezvous, authenticated direct-path checks and opaque WireGuard relay.
 //! This layer never changes the engine's signed peer-to-endpoint bindings.
-use crate::runtime::boot;
+mod discovery;
+mod fec;
+mod measure;
+mod mtu;
+mod peer;
+pub(crate) use peer::PeerOptions;
+mod stats;
+use crate::{auto::PathPolicy, runtime::boot};
 use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
+use measure::ViaRelay;
 use nagiori_policy::Network;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
+pub(crate) use stats::Reporter;
+use stats::{Mode, Stats, Traffic};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
@@ -57,7 +67,9 @@ fn identity(id: &str) -> Id {
 }
 
 fn random() -> Result<Id> {
-    let mut bytes = ZERO;
+    // ZERO is reserved on the wire. Only return a fully populated OS
+    // challenge, and fail the operation if the entropy source fails.
+    let mut bytes = Id::default();
     OsRng
         .try_fill_bytes(&mut bytes)
         .map_err(|_| anyhow::anyhow!("UDP challenge entropy unavailable"))?;
@@ -123,11 +135,10 @@ impl<'a> Frame<'a> {
         })
     }
 
-    fn send(&self, socket: &UdpSocket, to: Addr, key: &Secret) {
-        if self.body.len() > MAX_BODY {
-            return;
+    fn encode<'b>(&self, buf: &'b mut [u8], key: &Secret) -> std::io::Result<&'b [u8]> {
+        if self.body.len() > MAX_BODY || buf.len() < HEADER + self.body.len() + TAG {
+            return Err(ErrorKind::InvalidInput.into());
         }
-        let mut buf = [0; MAX_PACKET];
         buf[..4].copy_from_slice(MAGIC);
         buf[4] = self.kind;
         buf[5..21].copy_from_slice(&self.src);
@@ -137,12 +148,20 @@ impl<'a> Frame<'a> {
         let end = HEADER + self.body.len();
         buf[HEADER..end].copy_from_slice(self.body);
         let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(&**key) else {
-            return;
+            return Err(ErrorKind::InvalidInput.into());
         };
         mac.update(&buf[..end]);
         buf[end..end + TAG].copy_from_slice(&mac.finalize().into_bytes());
-        // Backpressure and unreachable destinations count as datagram loss.
-        let _ = socket.send_to(&buf[..end + TAG], to);
+        Ok(&buf[..end + TAG])
+    }
+
+    fn send(&self, socket: &UdpSocket, to: Addr, key: &Secret) -> std::io::Result<usize> {
+        socket.send_to(self.encode(&mut [0; MAX_PACKET], key)?, to)
+    }
+
+    // Admission to the local socket is observable. Delivery is not.
+    fn transmit(&self, socket: &UdpSocket, to: Addr, key: &Secret, counts: &mut Traffic) -> bool {
+        counts.sent(HEADER + self.body.len() + TAG, self.send(socket, to, key))
     }
 }
 
@@ -256,6 +275,7 @@ struct Member {
     registration: Limit,
     traffic: Limit,
     egress: Limit,
+    df_budget: Limit,
 }
 
 impl Member {
@@ -283,7 +303,7 @@ impl Member {
                 body,
                 deadline: now.saturating_add(CHALLENGE_LIFE),
             });
-            Frame {
+            let _ = Frame {
                 kind: CHALLENGE,
                 src: ZERO,
                 dst: f.src,
@@ -312,7 +332,7 @@ impl Member {
             session: Session::new(token, now),
             private: f.body[0] != 0,
         });
-        Frame {
+        let _ = Frame {
             kind: ACK,
             src: ZERO,
             dst: f.src,
@@ -370,6 +390,7 @@ impl Directory {
                     registration: Limit::default(),
                     traffic: Limit::default(),
                     egress: Limit::default(),
+                    df_budget: Limit::default(),
                 },
             );
         }
@@ -379,80 +400,96 @@ impl Directory {
         })
     }
 
-    fn receive(&mut self, socket: &UdpSocket, source: Addr, packet: &[u8], now: Duration) {
+    fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        source: Addr,
+        packet: &[u8],
+        now: Duration,
+    ) -> std::io::Result<()> {
         let Some(f) = Frame::parse(packet) else {
-            return;
+            return Ok(());
         };
         if source.port() < 1024 || scope(*source.ip()).is_none() || !self.total.allows(now, 65_536)
         {
-            return;
+            return Ok(());
         }
         let Some(sender) = self.members.get_mut(&f.src) else {
-            return;
+            return Ok(());
         };
         if !valid(packet, &sender.ticket) {
-            return;
+            return Ok(());
         }
         if matches!(f.kind, REGISTER | CONFIRM) {
             sender.register(socket, source, &f, now);
-            return;
+            return Ok(());
         }
         if !sender.traffic.allows(now, 8192) {
-            return;
+            return Ok(());
         }
         let Some(bound) = sender.current(now) else {
-            return;
+            return Ok(());
         };
         if source != bound.source
             || f.nonce != bound.session.token
             || !bound.session.rx.accept(f.seq)
         {
-            return;
+            return Ok(());
         }
         bound.session.alive = now;
         match f.kind {
             PING if f.dst == ZERO && f.body.is_empty() => {
                 let response = bound.session.frame(PONG, ZERO, f.src, &[]);
-                response.send(socket, source, &sender.ticket);
+                let _ = response.send(socket, source, &sender.ticket);
             }
             QUERY if !bound.private && f.dst != f.src && f.body.len() == 6 => {
                 let Some(other) = self.members.get_mut(&f.dst).and_then(|p| p.current(now)) else {
-                    return;
+                    return Ok(());
                 };
                 if other.private {
-                    return;
+                    return Ok(());
                 }
                 let addr = addr_bytes(other.source);
                 let Some(sender) = self.members.get_mut(&f.src) else {
-                    return;
+                    return Ok(());
                 };
                 if let Some(bound) = &mut sender.binding {
-                    bound.session.frame(CANDIDATE, f.dst, f.src, &addr).send(
+                    let _ = bound.session.frame(CANDIDATE, f.dst, f.src, &addr).send(
                         socket,
                         source,
                         &sender.ticket,
                     );
                 }
             }
-            FORWARD if f.dst != f.src && f.body.len() >= 32 => {
+            FORWARD | mtu::FORWARD_DF if f.dst != f.src && f.body.len() >= 32 => {
+                let df = f.kind == mtu::FORWARD_DF;
+                if df
+                    && (!sender.df_budget.allows(now, 2 * PEER_LIMIT as u32)
+                        || !mtu::forwardable(&f))
+                {
+                    return Ok(());
+                }
                 let Some(other) = self.members.get_mut(&f.dst) else {
-                    return;
+                    return Ok(());
                 };
                 if !other.egress.allows(now, 8192) {
-                    return;
+                    return Ok(());
                 }
                 let Some(target) = other.current(now) else {
-                    return;
+                    return Ok(());
                 };
                 let to = target.source;
-                target.session.frame(DELIVERY, f.src, f.dst, f.body).send(
-                    socket,
-                    to,
-                    &other.ticket,
-                );
+                let kind = if df { mtu::DELIVERY_DF } else { DELIVERY };
+                let packet = target.session.frame(kind, f.src, f.dst, f.body);
+                if df {
+                    packet.send_df(socket, to, &other.ticket)?;
+                } else {
+                    let _ = packet.send(socket, to, &other.ticket);
+                }
             }
             _ => (),
         }
+        Ok(())
     }
 }
 
@@ -465,7 +502,7 @@ pub fn serve(socket: UdpSocket, tickets: BTreeMap<String, [u8; 32]>) -> Result<(
     loop {
         match socket.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(source))) => {
-                directory.receive(&socket, source, &buf[..n], boot())
+                directory.receive(&socket, source, &buf[..n], boot())?
             }
             Ok(_) => (),
             Err(e)
@@ -492,11 +529,16 @@ struct Attempt {
 
 struct Route {
     key: Secret,
+    measurement: Option<measure::Channel>,
+    discovery: Option<mtu::Channel>,
+    peer_channel: Option<peer::Channel>,
+    fec: Option<fec::Channel>,
+    adaptive: Option<stats::Adaptive>,
     expires: Duration,
     candidate: Option<Addr>,
     candidate_until: Duration,
     direct_until: Duration,
-    challenge: Option<Id>,
+    challenge: Option<(Id, Duration)>,
     next_query: Duration,
     awaiting_candidate: bool,
     control: Session,
@@ -513,9 +555,21 @@ impl Route {
             .filter(|_| now < self.direct_until && now < self.expires)
     }
 
-    fn set_candidate(&mut self, remote: Option<Addr>, now: Duration) {
+    fn set_candidate(&mut self, remote: Option<Addr>, now: Duration, probes: &mut stats::Probes) {
         if self.candidate != remote {
-            self.challenge = None;
+            if let Some(state) = &mut self.adaptive {
+                *state = stats::Adaptive::default();
+            }
+            if let Some(channel) = &mut self.discovery {
+                channel.reset_direct();
+            }
+            if let Some(channel) = &mut self.fec {
+                channel.invalidate(Mode::Direct);
+            }
+            if let Some(channel) = &mut self.peer_channel {
+                channel.reset_requests();
+            }
+            probes.reset(self.challenge.take().is_some());
             self.candidate = remote;
             self.direct_until = Duration::ZERO;
         }
@@ -529,23 +583,31 @@ impl Route {
         target: Id,
         now: Duration,
         next_probe: &mut Duration,
+        stats: &mut Stats,
     ) -> Result<()> {
         let Some(remote) = self.candidate else {
             return Ok(());
         };
+        if now >= *next_probe {
+            if let Some((_, sent)) = self.challenge.take() {
+                stats.probes.timeout(sent);
+            }
+        }
         // An established peer can continue proving reachability even during
         // a directory outage. Stale, unverified candidates are discarded.
         if now >= self.candidate_until && self.direct(now).is_none() {
-            self.candidate = None;
-            self.challenge = None;
+            self.set_candidate(None, now, &mut stats.probes);
             return Ok(());
         }
         if now >= *next_probe {
             let challenge = random()?;
             let mut frame = self.control.frame(PROBE, me, target, &[]);
             frame.nonce = challenge;
-            frame.send(socket, remote, &self.key);
-            self.challenge = Some(challenge);
+            if frame.transmit(socket, remote, &self.key, &mut stats.control) {
+                self.challenge = Some((challenge, now));
+                stats.probes.sent();
+            }
+            // Local errors consume probe budget but cannot time out later.
             *next_probe = now.saturating_add(PROBE_INTERVAL);
         }
         Ok(())
@@ -556,36 +618,149 @@ struct Peer {
     id: String,
     endpoint: Addr,
     route: Option<Route>,
-    direct: Option<bool>,
+    stats: Stats,
     // A changed candidate or a fresh key must not reset the traffic budget.
     next_probe: Duration,
     echo_limit: Limit,
+    measure_budget: measure::Budget,
+    mtu_budget: mtu::Budget,
+    fec_budget: fec::Budget,
+    next_peer_probe: Duration,
+    peer_echo_limit: Limit,
+    forward_limit: Limit,
 }
 
-impl Peer {
-    fn report(&mut self, now: Duration, registered: bool) {
-        let Some(route) = &self.route else {
-            return;
-        };
-        let direct = route.direct(now).is_some();
-        if now < route.expires && (direct || registered) && self.direct != Some(direct) {
-            eprintln!(
-                "path peer={} mode={}",
-                self.id,
-                if direct { "direct" } else { "relay" }
-            );
-            self.direct = Some(direct);
+// Only the transmit decision consults a preference. It never authorizes
+// a source or alters the independent direct reachability proof.
+enum Destination {
+    Direct(Addr),
+    PeerRelay,
+    Relay,
+}
+
+impl Route {
+    fn destination(
+        &self,
+        now: Duration,
+        relay: Option<&Session>,
+    ) -> Option<(Destination, Duration)> {
+        if now >= self.expires {
+            return None;
         }
+        let registration = relay
+            .map(|s| s.alive.saturating_add(CLIENT_LIFE).min(self.expires))
+            .filter(|&until| now < until);
+        if let Some(remote) = self.direct(now) {
+            if let (Some(until), Some(proof)) = (
+                registration,
+                self.adaptive
+                    .as_ref()
+                    .and_then(|state| state.preferred_until(now)),
+            ) {
+                return Some((Destination::Relay, until.min(proof)));
+            }
+            return Some((
+                Destination::Direct(remote),
+                self.direct_until.min(self.expires),
+            ));
+        }
+        if let Some(until) = self.peer_channel.as_ref().and_then(|c| c.until(now)) {
+            return Some((Destination::PeerRelay, until.min(self.expires)));
+        }
+        registration.map(|until| (Destination::Relay, until))
     }
 }
 
+impl Peer {
+    fn report(&mut self, now: Duration, relay: Option<&Session>) {
+        self.stats.direct_verified = self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.direct(now).is_some());
+        self.stats.peer_relay_verified = self.route.as_ref().is_some_and(|r| {
+            now < r.expires && r.peer_channel.as_ref().and_then(|c| c.until(now)).is_some()
+        });
+        let (mode, until) = match self.route.as_ref().and_then(|r| r.destination(now, relay)) {
+            Some((Destination::Direct(_), end)) => (Mode::Direct, end),
+            Some((Destination::Relay, end)) => (Mode::Relay, end),
+            Some((Destination::PeerRelay, end)) => (Mode::PeerRelay, end),
+            None => (Mode::Unavailable, now),
+        };
+        if let Some(report) = &mut self.stats.mtu_discovery {
+            report.refresh(
+                self.route.as_ref().and_then(|r| r.discovery.as_ref()),
+                now,
+                self.stats.direct_verified,
+                relay.is_some_and(|s| now.saturating_sub(s.alive) < CLIENT_LIFE),
+            );
+        }
+        if let Some(report) = &mut self.stats.fec {
+            report.group_size = self
+                .route
+                .as_mut()
+                .and_then(|r| r.fec.as_mut())
+                .map_or(0, |c| c.select(mode, now));
+        }
+        let previous = self.stats.selected;
+        if self.stats.select(mode, now, until) {
+            let mut size_decision = false;
+            if let Some(channel) = self.route.as_mut().and_then(|r| r.discovery.as_mut()) {
+                channel.revalidate(mode, now);
+                size_decision = channel.preference(now) == Some(mode);
+            }
+            let (name, reason) = match mode {
+                Mode::Relay if self.stats.direct_verified && size_decision => ("relay", "mtu"),
+                Mode::Direct => ("direct", "verified"),
+                Mode::PeerRelay => ("peer-relay", "verified"),
+                Mode::Relay if self.stats.direct_verified => ("relay", "quality"),
+                _ => ("relay", "registration"),
+            };
+            eprintln!("path peer={} mode={name} reason={reason}", self.id);
+        } else if previous != mode {
+            eprintln!(
+                "path peer={} mode=unavailable reason=no-valid-path-or-key",
+                self.id
+            );
+        }
+    }
+
+    fn reset_probes(&mut self) {
+        self.cancel_measurement();
+        if let Some(stats) = &mut self.stats.peer_relay_probes {
+            if let Some(c) = self.route.as_mut().and_then(|r| r.peer_channel.as_mut()) {
+                c.reset(stats);
+            }
+        }
+        let pending = self.route.as_ref().is_some_and(|r| r.challenge.is_some());
+        self.stats.probes.reset(pending);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Inbound {
+    Data(Addr, Vec<u8>),
+    Recovery(Addr, Vec<u8>),
+}
+
+pub(crate) struct PathKeys {
+    pub probe: Secret,
+    pub relay_probe: Option<Secret>,
+    pub mtu_probe: Option<Secret>,
+    pub peer_key: Option<Secret>,
+    pub fec: Option<Secret>,
+}
+
 pub struct Paths {
+    local_id: String,
+    mtu: u16,
+    relay_control: Traffic,
     server: Addr,
     local: Addr,
     observed: Option<Addr>,
     me: Id,
     ticket: Secret,
-    private: bool,
+    policy: PathPolicy,
+    peer_role: peer::Role,
     overlay: (u32, u32),
     peers: BTreeMap<Id, Peer>,
     registration: Option<Attempt>,
@@ -600,8 +775,9 @@ impl Paths {
         id: &str,
         ticket: [u8; 32],
         net: &Network,
-        relay_only: bool,
+        policy: PathPolicy,
     ) -> Result<Self> {
+        policy.check_relay(Some(server))?;
         ensure!(
             server.port() > 0 && scope(*server.ip()).is_some() && !net.cidr.contains(server.ip()),
             "invalid UDP relay address"
@@ -639,19 +815,29 @@ impl Paths {
                     id: node.id.clone(),
                     endpoint,
                     route: None,
-                    direct: None,
+                    stats: Stats::default(),
                     next_probe: Duration::ZERO,
                     echo_limit: Limit::default(),
+                    measure_budget: measure::Budget::default(),
+                    mtu_budget: mtu::Budget::default(),
+                    fec_budget: fec::Budget::default(),
+                    next_peer_probe: Duration::ZERO,
+                    peer_echo_limit: Limit::default(),
+                    forward_limit: Limit::default(),
                 },
             );
         }
         Ok(Self {
+            local_id: id.to_owned(),
+            mtu: net.mtu,
+            relay_control: Traffic::default(),
             server,
             local,
             observed: None,
             me,
             ticket: Zeroizing::new(ticket),
-            private: relay_only,
+            policy,
+            peer_role: peer::Role::Off,
             overlay: (
                 u32::from(net.cidr.network()),
                 u32::from(net.cidr.broadcast()),
@@ -664,9 +850,57 @@ impl Paths {
         })
     }
 
-    pub fn set_key(&mut self, id: &str, probe: [u8; 32], expires: Duration) -> Result<()> {
+    #[cfg(test)]
+    fn set_key(
+        &mut self,
+        id: &str,
+        probe: Secret,
+        relay_probe: Option<Secret>,
+        mtu_probe: Option<Secret>,
+        peer_key: Option<Secret>,
+        expires: Duration,
+    ) -> Result<()> {
+        self.install_keys(
+            id,
+            PathKeys {
+                probe,
+                relay_probe,
+                mtu_probe,
+                peer_key,
+                fec: None,
+            },
+            expires,
+        )
+    }
+
+    pub(crate) fn install_keys(
+        &mut self,
+        id: &str,
+        keys: PathKeys,
+        expires: Duration,
+    ) -> Result<()> {
+        let PathKeys {
+            probe,
+            relay_probe,
+            mtu_probe,
+            peer_key,
+            fec,
+        } = keys;
+        let all = [
+            Some(&probe),
+            relay_probe.as_ref(),
+            mtu_probe.as_ref(),
+            peer_key.as_ref(),
+            fec.as_ref(),
+        ];
         ensure!(
-            probe != [0; 32] && probe != *self.ticket,
+            peer_key.is_some() == self.peer_relay_enabled()
+                && all
+                    .iter()
+                    .enumerate()
+                    .all(|(i, key)| key.is_none_or(|k| **k != [0; 32]
+                        && k != &self.ticket
+                        && !all[..i].contains(&Some(k)))),
             "invalid independent path key"
         );
         let peer = self
@@ -675,14 +909,36 @@ impl Paths {
             .context("path peer not configured")?;
         ensure!(peer.id == id, "path identity collision");
         if let Some(route) = &mut peer.route {
-            if *route.key == probe {
+            if route.key == probe {
                 // Never reset replay windows or extend a key on duplicate install.
                 route.expires = route.expires.min(expires);
                 return Ok(());
             }
         }
+        peer.reset_probes();
+        peer.stats.comparing = relay_probe.is_some();
+        if mtu_probe.is_some() {
+            peer.stats
+                .mtu_discovery
+                .get_or_insert_with(Default::default);
+        } else {
+            peer.stats.mtu_discovery = None;
+        }
+        if fec.is_some() {
+            peer.stats
+                .fec
+                .get_or_insert_with(Default::default)
+                .group_size = 0;
+        } else {
+            peer.stats.fec = None;
+        }
         peer.route = Some(Route {
-            key: Zeroizing::new(probe),
+            key: probe,
+            measurement: relay_probe.map(measure::Channel::new),
+            discovery: mtu_probe.map(|key| mtu::Channel::new(key, self.mtu)),
+            peer_channel: peer_key.map(peer::Channel::new),
+            fec: fec.map(|key| fec::Channel::new(key, self.mtu)),
+            adaptive: (self.policy == PathPolicy::Adaptive).then(stats::Adaptive::default),
             expires,
             candidate: None,
             candidate_until: Duration::ZERO,
@@ -693,6 +949,7 @@ impl Paths {
             control: Session::new(ZERO, Duration::ZERO),
             data: Session::new(ZERO, Duration::ZERO),
         });
+        self.reset_host_link(identity(id));
         Ok(())
     }
 
@@ -703,13 +960,19 @@ impl Paths {
             .is_some_and(|s| now.saturating_sub(s.alive) >= CLIENT_LIFE)
         {
             self.session = None;
+            for peer in self.peers.values_mut() {
+                peer.cancel_measurement();
+            }
             self.next_hello = Duration::ZERO;
         }
         if let Some(session) = &mut self.session {
             if now >= self.next_ping {
-                session
-                    .frame(PING, self.me, ZERO, &[])
-                    .send(socket, self.server, &self.ticket);
+                session.frame(PING, self.me, ZERO, &[]).transmit(
+                    socket,
+                    self.server,
+                    &self.ticket,
+                    &mut self.relay_control,
+                );
                 self.next_ping = now.saturating_add(PULSE);
             }
         } else if now >= self.next_hello {
@@ -720,7 +983,7 @@ impl Paths {
                 deadline: now.saturating_add(CHALLENGE_LIFE),
             });
             let mut body = [0; 23];
-            body[0] = u8::from(self.private);
+            body[0] = u8::from(self.policy == PathPolicy::RelayOnly);
             Frame {
                 kind: REGISTER,
                 src: self.me,
@@ -729,26 +992,25 @@ impl Paths {
                 seq: 0,
                 body: &body,
             }
-            .send(socket, self.server, &self.ticket);
+            .transmit(socket, self.server, &self.ticket, &mut self.relay_control);
             self.next_hello = now.saturating_add(RETRY);
         }
+        self.tick_peer_relay(socket, now);
         for (&tag, peer) in &mut self.peers {
             if peer.route.as_ref().is_some_and(|r| now >= r.expires) {
+                peer.reset_probes();
                 peer.route = None;
-                peer.direct = None;
+                peer.report(now, self.session.as_ref());
             }
             let Some(route) = &mut peer.route else {
                 continue;
             };
-            if !self.private {
+            if self.policy != PathPolicy::RelayOnly {
                 if let Some(session) = &mut self.session {
                     if now >= route.next_query {
-                        session.frame(QUERY, self.me, tag, &[0; 6]).send(
-                            socket,
-                            self.server,
-                            &self.ticket,
-                        );
-                        route.awaiting_candidate = true;
+                        route.awaiting_candidate = session
+                            .frame(QUERY, self.me, tag, &[0; 6])
+                            .transmit(socket, self.server, &self.ticket, &mut self.relay_control);
                         route.next_query = now.saturating_add(if route.candidate.is_some() {
                             PULSE
                         } else {
@@ -756,9 +1018,86 @@ impl Paths {
                         });
                     }
                 }
-                route.probe(socket, self.me, tag, now, &mut peer.next_probe)?;
+                route.probe(
+                    socket,
+                    self.me,
+                    tag,
+                    now,
+                    &mut peer.next_probe,
+                    &mut peer.stats,
+                )?;
             }
-            peer.report(now, self.session.is_some());
+            if let Some(session) = &mut self.session {
+                peer.measure(
+                    tag,
+                    ViaRelay {
+                        socket,
+                        server: self.server,
+                        ticket: &self.ticket,
+                        session,
+                        local: self.me,
+                        now,
+                    },
+                );
+            }
+            if let Some(route) = &mut peer.route {
+                let direct = route.direct(now);
+                if let (Some(channel), Some(report)) =
+                    (&mut route.discovery, &mut peer.stats.mtu_discovery)
+                {
+                    if let Some(remote) = direct {
+                        channel.tick(
+                            mtu::Context {
+                                local: self.me,
+                                now,
+                                budget: &mut peer.mtu_budget,
+                                report,
+                            },
+                            mtu::Hop::Direct(socket, remote),
+                            tag,
+                        )?;
+                    } else {
+                        channel.reset_direct();
+                    }
+                    if let Some(session) = &mut self.session {
+                        channel.tick(
+                            mtu::Context {
+                                local: self.me,
+                                now,
+                                budget: &mut peer.mtu_budget,
+                                report,
+                            },
+                            mtu::Hop::Relay(ViaRelay {
+                                socket,
+                                server: self.server,
+                                ticket: &self.ticket,
+                                session,
+                                local: self.me,
+                                now,
+                            }),
+                            tag,
+                        )?;
+                    }
+                }
+                if let Some(state) = &mut route.adaptive {
+                    let both = self.session.is_some() && direct.is_some();
+                    let size = route.discovery.as_ref().and_then(|c| c.preference(now));
+                    state.update(&peer.stats, now, both, size);
+                }
+            }
+            peer.report(now, self.session.as_ref());
+            if peer.stats.fec.is_some() {
+                peer.fec_tick(
+                    fec::Link {
+                        socket,
+                        to: self.server,
+                        me: self.me,
+                        peer: tag,
+                        relay: self.session.as_mut().map(|s| (s, &self.ticket)),
+                    },
+                    now,
+                );
+            }
         }
         Ok(())
     }
@@ -774,7 +1113,7 @@ impl Paths {
             CHALLENGE
                 if f.nonce == attempt.hello
                     && f.body.len() == 23
-                    && f.body[0] == u8::from(self.private) =>
+                    && f.body[0] == u8::from(self.policy == PathPolicy::RelayOnly) =>
             {
                 let mut token = ZERO;
                 token.copy_from_slice(&f.body[1..17]);
@@ -793,7 +1132,12 @@ impl Paths {
                     seq: 0,
                     body: f.body,
                 }
-                .send(socket, self.server, &self.ticket);
+                .transmit(
+                    socket,
+                    self.server,
+                    &self.ticket,
+                    &mut self.relay_control,
+                );
             }
             ACK if f.body.is_empty() => {
                 let Some((_, observed)) = attempt.cookie.filter(|(token, _)| *token == f.nonce)
@@ -805,14 +1149,15 @@ impl Paths {
                 self.registration = None;
                 self.next_ping = now.saturating_add(PULSE);
                 for peer in self.peers.values_mut() {
+                    peer.cancel_measurement();
                     if let Some(route) = &mut peer.route {
                         if changed {
-                            route.set_candidate(None, now);
+                            route.set_candidate(None, now, &mut peer.stats.probes);
                         }
                         route.awaiting_candidate = false;
                         route.next_query = Duration::ZERO;
                     }
-                    peer.report(now, true);
+                    peer.report(now, self.session.as_ref());
                 }
             }
             _ => (),
@@ -853,7 +1198,7 @@ impl Paths {
         socket: &UdpSocket,
         f: &Frame<'_>,
         now: Duration,
-    ) -> Option<(Addr, Vec<u8>)> {
+    ) -> Option<Inbound> {
         if matches!(f.kind, CHALLENGE | ACK) {
             self.registration_reply(socket, f, now);
             return None;
@@ -869,7 +1214,7 @@ impl Paths {
             session.alive = now;
             return None;
         }
-        let candidate = if f.kind == CANDIDATE && !self.private {
+        let candidate = if f.kind == CANDIDATE && self.policy != PathPolicy::RelayOnly {
             let peer = self.peers.get_mut(&f.src)?;
             let route = peer.route.as_mut()?;
             if !route.accept_announcement(now) {
@@ -889,9 +1234,51 @@ impl Paths {
             return None;
         }
         if let Some(remote) = candidate {
-            route.set_candidate(Some(remote), now);
+            route.set_candidate(Some(remote), now, &mut peer.stats.probes);
         }
-        (f.kind == DELIVERY && f.body.len() >= 32).then(|| (peer.endpoint, f.body.to_vec()))
+        // MSP1 cannot be a WireGuard message type. Consume the entire
+        // namespace here, including disabled, malformed and unknown probes.
+        if let Some(kind) = mtu::relay_kind(f) {
+            let channel = route.discovery.as_mut()?;
+            channel.receive(
+                mtu::Context {
+                    local: self.me,
+                    now,
+                    budget: &mut peer.mtu_budget,
+                    report: peer.stats.mtu_discovery.as_mut()?,
+                },
+                mtu::Hop::Relay(ViaRelay {
+                    socket,
+                    server: self.server,
+                    ticket: &self.ticket,
+                    session: self.session.as_mut()?,
+                    local: self.me,
+                    now,
+                }),
+                f.body,
+                kind,
+            );
+            return None;
+        }
+        if f.kind == DELIVERY && f.body.starts_with(MAGIC) {
+            if fec::is_relay(f.body) {
+                return peer.receive_fec(Mode::Relay, self.me, f.src, f.body, now);
+            }
+            peer.receive_measurement(
+                f,
+                ViaRelay {
+                    socket,
+                    server: self.server,
+                    ticket: &self.ticket,
+                    session: self.session.as_mut()?,
+                    local: self.me,
+                    now,
+                },
+            );
+            return None;
+        }
+        (f.kind == DELIVERY && f.body.len() >= 32)
+            .then(|| Inbound::Data(peer.endpoint, f.body.to_vec()))
     }
 
     pub fn inbound(
@@ -900,10 +1287,15 @@ impl Paths {
         source: Addr,
         packet: &[u8],
         now: Duration,
-    ) -> Result<Option<(Addr, Vec<u8>)>> {
+    ) -> Result<Option<Inbound>> {
         let Some(f) = Frame::parse(packet) else {
             return Ok(None);
         };
+        if matches!(f.kind, peer::FORWARD | peer::DELIVERY) {
+            return Ok(self
+                .receive_peer_relay(socket, source, packet, &f, now)
+                .map(|(from, data)| Inbound::Data(from, data)));
+        }
         if f.dst != self.me {
             return Ok(None);
         }
@@ -914,7 +1306,7 @@ impl Paths {
             return Ok(self.receive_relay(socket, &f, now));
         }
         // The sender must match the exact candidate admitted by safe().
-        if self.private {
+        if self.policy == PathPolicy::RelayOnly {
             return Ok(None);
         }
         let Some(peer) = self.peers.get_mut(&f.src) else {
@@ -926,8 +1318,36 @@ impl Paths {
         if now >= route.expires
             || route.candidate != Some(source)
             || (now >= route.candidate_until && route.direct(now).is_none())
-            || !valid(packet, &route.key)
         {
+            return Ok(None);
+        }
+        if fec::is_direct(f.kind) {
+            if route.direct(now) == Some(source) {
+                return Ok(peer.receive_fec(Mode::Direct, self.me, f.src, packet, now));
+            }
+            return Ok(None);
+        }
+        if mtu::is_direct(f.kind) {
+            if let (Some(channel), Some(report), Some(remote)) = (
+                &mut route.discovery,
+                &mut peer.stats.mtu_discovery,
+                (now < route.direct_until).then_some(source),
+            ) {
+                channel.receive(
+                    mtu::Context {
+                        local: self.me,
+                        now,
+                        budget: &mut peer.mtu_budget,
+                        report,
+                    },
+                    mtu::Hop::Direct(socket, remote),
+                    packet,
+                    f.kind,
+                );
+            }
+            return Ok(None);
+        }
+        if !valid(packet, &route.key) {
             return Ok(None);
         }
         match f.kind {
@@ -939,16 +1359,33 @@ impl Paths {
             {
                 let mut response = route.control.frame(ECHO, self.me, f.src, &[]);
                 response.nonce = f.nonce;
-                response.send(socket, source, &route.key);
+                response.transmit(socket, source, &route.key, &mut peer.stats.control);
             }
             ECHO if f.body.is_empty()
-                && Some(f.nonce) == route.challenge
+                && route.challenge.is_some_and(|(nonce, _)| nonce == f.nonce)
                 && now < peer.next_probe
                 && route.control.rx.accept(f.seq) =>
             {
-                route.challenge = None;
+                let Some((_, sent)) = route.challenge.take() else {
+                    return Ok(None);
+                };
+                peer.stats.probes.reply(sent, now);
+                if now >= route.direct_until {
+                    if let Some(channel) = &mut route.peer_channel {
+                        channel.reset_requests();
+                    }
+                    if let Some(state) = &mut route.adaptive {
+                        *state = stats::Adaptive::default();
+                    }
+                    if let Some(channel) = &mut route.discovery {
+                        channel.reset_direct();
+                    }
+                    if let Some(channel) = &mut route.fec {
+                        channel.invalidate(Mode::Direct);
+                    }
+                }
                 route.direct_until = now.saturating_add(DIRECT_LIFE);
-                peer.report(now, self.session.is_some());
+                peer.report(now, self.session.as_ref());
             }
             DIRECT
                 if f.body.len() >= 32
@@ -956,7 +1393,7 @@ impl Paths {
                     && route.direct(now) == Some(source)
                     && route.data.rx.accept(f.seq) =>
             {
-                return Ok(Some((peer.endpoint, f.body.to_vec())));
+                return Ok(Some(Inbound::Data(peer.endpoint, f.body.to_vec())));
             }
             _ => (),
         }
@@ -983,24 +1420,93 @@ impl Paths {
         let Some(route) = &mut peer.route else {
             return Ok(());
         };
-        if now >= route.expires {
-            return Ok(());
-        }
-        if let Some(remote) = route.direct(now) {
-            route
-                .data
-                .frame(DIRECT, self.me, tag, packet)
-                .send(socket, remote, &route.key);
-        } else if let Some(session) = &mut self.session {
-            if now.saturating_sub(session.alive) < CLIENT_LIFE {
-                session.frame(FORWARD, self.me, tag, packet).send(
+        match route.destination(now, self.session.as_ref()) {
+            Some((Destination::Direct(remote), _)) => {
+                if route.data.frame(DIRECT, self.me, tag, packet).transmit(
                     socket,
-                    self.server,
-                    &self.ticket,
-                );
+                    remote,
+                    &route.key,
+                    &mut peer.stats.direct,
+                ) && route.fec.is_some()
+                {
+                    peer.fec_sent(
+                        fec::Link {
+                            socket,
+                            to: remote,
+                            me: self.me,
+                            peer: tag,
+                            relay: None,
+                        },
+                        packet,
+                        now,
+                    );
+                }
             }
+            Some((Destination::PeerRelay, _)) => {
+                self.send_via_peer(socket, tag, packet, now, false);
+            }
+            Some((Destination::Relay, _)) => {
+                if let Some(session) = &mut self.session {
+                    if session.frame(FORWARD, self.me, tag, packet).transmit(
+                        socket,
+                        self.server,
+                        &self.ticket,
+                        &mut peer.stats.relay,
+                    ) && route.fec.is_some()
+                    {
+                        peer.fec_sent(
+                            fec::Link {
+                                socket,
+                                to: self.server,
+                                me: self.me,
+                                peer: tag,
+                                relay: Some((session, &self.ticket)),
+                            },
+                            packet,
+                            now,
+                        );
+                    }
+                }
+            }
+            None => {}
         }
         Ok(())
+    }
+
+    // Called only after the inner WireGuard and ACL checks produced a TUN packet.
+    pub(crate) fn verified_rx(
+        &mut self,
+        from: Addr,
+        source: Addr,
+        packet: &[u8],
+        now: Duration,
+    ) -> Option<Vec<u8>> {
+        let peer = self.peers.values_mut().find(|p| p.endpoint == from)?;
+        let mode = if source == self.server {
+            peer.stats.relay.verified_rx(packet.len());
+            Mode::Relay
+        } else if packet.get(4) == Some(&peer::DELIVERY) {
+            if let Some(stats) = &mut peer.stats.peer_relay {
+                stats.verified_rx(packet.len());
+            }
+            Mode::PeerRelay
+        } else {
+            peer.stats.direct.verified_rx(packet.len());
+            Mode::Direct
+        };
+        let channel = peer.route.as_mut()?.fec.as_mut()?;
+        channel.original(mode, Frame::parse(packet)?.body, now)
+    }
+
+    pub(crate) fn recovery_result(&mut self, from: Addr, accepted: bool) {
+        if let Some(report) = self
+            .peers
+            .values_mut()
+            .find(|p| p.endpoint == from)
+            .and_then(|p| p.stats.fec.as_mut())
+        {
+            report.result(accepted);
+        }
     }
 }
 
@@ -1048,7 +1554,7 @@ mod tests {
 
     fn dispatch(d: &mut Directory, s: &UdpSocket, now: Duration) -> Result<()> {
         let (src, packet) = read(s)?;
-        d.receive(s, src, &packet, now);
+        d.receive(s, src, &packet, now)?;
         Ok(())
     }
 
@@ -1073,21 +1579,21 @@ mod tests {
     fn challenge_is_bound_to_the_observed_socket_and_single_use() -> Result<()> {
         let (s, r, other) = (socket()?, socket()?, socket()?);
         let mut d = directory()?;
-        let mut a = Paths::new(addr(&r)?, A, [1; 32], &network()?, false)?;
+        let mut a = Paths::new(addr(&r)?, A, [1; 32], &network()?, PathPolicy::RelayAllowed)?;
         a.tick(&s, START)?;
         dispatch(&mut d, &r, START)?;
         control(&mut a, &s, START)?;
         let (from, reply) = read(&r)?;
-        d.receive(&r, addr(&other)?, &reply, START);
+        d.receive(&r, addr(&other)?, &reply, START)?;
         assert!(d.members[&a.me].binding.is_none());
         let mut corrupt = reply.clone();
         corrupt[HEADER + 1] ^= 1;
-        d.receive(&r, from, &corrupt, START);
+        d.receive(&r, from, &corrupt, START)?;
         assert!(d.members[&a.me].binding.is_none());
-        d.receive(&r, from, &reply, START);
+        d.receive(&r, from, &reply, START)?;
         control(&mut a, &s, START)?;
         assert!(d.members[&a.me].binding.is_some());
-        d.receive(&r, from, &reply, START + BIND_LIFE);
+        d.receive(&r, from, &reply, START + BIND_LIFE)?;
         assert!(d
             .members
             .get_mut(&a.me)
@@ -1103,19 +1609,33 @@ mod tests {
         let (sa, sb, r) = (socket()?, socket()?, socket()?);
         let net = network()?;
         let mut d = directory()?;
-        let mut a = Paths::new(addr(&r)?, A, [1; 32], &net, true)?;
-        let mut b = Paths::new(addr(&r)?, B, [2; 32], &net, false)?;
+        let mut a = Paths::new(addr(&r)?, A, [1; 32], &net, PathPolicy::RelayOnly)?;
+        let mut b = Paths::new(addr(&r)?, B, [2; 32], &net, PathPolicy::RelayAllowed)?;
         register(&mut d, &r, &mut a, &sa)?;
         register(&mut d, &r, &mut b, &sb)?;
-        a.set_key(B, PROOF, START + BIND_LIFE)?;
-        b.set_key(A, PROOF, START + BIND_LIFE)?;
+        a.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
         a.tick(&sa, START)?;
         a.send_at(&sa, a.peers[&b.me].endpoint, &[4; MAX_BODY], START)?;
         let (from, request) = read(&r)?;
         assert_eq!(request.len(), MAX_PACKET);
-        d.receive(&r, addr(&sb)?, &request, START);
-        d.receive(&r, from, &request, START);
-        d.receive(&r, from, &request, START);
+        d.receive(&r, addr(&sb)?, &request, START)?;
+        d.receive(&r, from, &request, START)?;
+        d.receive(&r, from, &request, START)?;
         let (src, delivered) = read(&sb)?;
         assert_eq!(src, addr(&r)?);
         assert_eq!(d.members[&b.me].egress.count, 1);
@@ -1125,7 +1645,7 @@ mod tests {
         assert!(b.inbound(&sb, src, &forged, START)?.is_none());
         assert_eq!(
             b.inbound(&sb, src, &delivered, START)?,
-            Some((b.peers[&a.me].endpoint, vec![4; MAX_BODY]))
+            Some(Inbound::Data(b.peers[&a.me].endpoint, vec![4; MAX_BODY]))
         );
         assert!(b.inbound(&sb, src, &delivered, START)?.is_none());
         assert!(
@@ -1147,12 +1667,26 @@ mod tests {
             node.endpoint = Some(addr(if node.id == A { &sa } else { &sb })?);
         }
         let mut d = directory()?;
-        let mut a = Paths::new(addr(&r)?, A, [1; 32], &net, false)?;
-        let mut b = Paths::new(addr(&r)?, B, [2; 32], &net, false)?;
+        let mut a = Paths::new(addr(&r)?, A, [1; 32], &net, PathPolicy::RelayAllowed)?;
+        let mut b = Paths::new(addr(&r)?, B, [2; 32], &net, PathPolicy::RelayAllowed)?;
         register(&mut d, &r, &mut a, &sa)?;
         register(&mut d, &r, &mut b, &sb)?;
-        a.set_key(B, PROOF, START + BIND_LIFE)?;
-        b.set_key(A, PROOF, START + BIND_LIFE)?;
+        a.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
         let dst = a.peers[&b.me].endpoint;
         a.tick(&sa, START)?;
         b.tick(&sb, START)?;
@@ -1171,11 +1705,17 @@ mod tests {
         corrupt[HEADER] ^= 1;
         a.inbound(&sa, src, &corrupt, START)?;
         a.inbound(&sa, addr(&sa)?, &echo, START)?;
-        assert_eq!(a.peers[&b.me].direct, Some(false));
+        assert_eq!(a.peers[&b.me].stats.selected, Mode::Relay);
+        assert!(a.peers[&b.me].stats.probes.snapshot(START)["rtt_ms"].is_null());
         a.inbound(&sa, src, &echo, START)?;
+        a.inbound(&sa, src, &echo, START)?;
+        assert_eq!(
+            a.peers[&b.me].stats.probes.snapshot(START)["reply_total"],
+            1
+        );
         control(&mut b, &sb, START)?;
-        assert_eq!(a.peers[&b.me].direct, Some(true));
-        assert_eq!(b.peers[&a.me].direct, Some(true));
+        assert_eq!(a.peers[&b.me].stats.selected, Mode::Direct);
+        assert_eq!(b.peers[&a.me].stats.selected, Mode::Direct);
         a.send_at(&sa, dst, &[4; 64], START)?;
         let (from, data) = read(&sb)?;
         assert_eq!(from, addr(&sa)?);
@@ -1184,16 +1724,26 @@ mod tests {
         assert!(b.inbound(&sb, from, &forged, START)?.is_none());
         assert_eq!(
             b.inbound(&sb, from, &data, START)?,
-            Some((b.peers[&a.me].endpoint, vec![4; 64]))
+            Some(Inbound::Data(b.peers[&a.me].endpoint, vec![4; 64]))
         );
-        b.set_key(A, PROOF, START + 2 * BIND_LIFE)?;
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + 2 * BIND_LIFE,
+        )?;
         assert!(b.inbound(&sb, from, &data, START)?.is_none());
 
         let later = START + DIRECT_LIFE;
         a.tick(&sa, later)?;
-        assert_eq!(a.peers[&b.me].direct, Some(false));
+        assert_eq!(a.peers[&b.me].stats.selected, Mode::Relay);
         a.inbound(&sa, src, &echo, later)?;
-        assert_eq!(a.peers[&b.me].direct, Some(false));
+        let sample = a.peers[&b.me].stats.probes.snapshot(later);
+        assert!(sample["rtt_ms"].is_null());
+        assert_eq!(sample["reply_total"], 1);
+        assert_eq!(a.peers[&b.me].stats.selected, Mode::Relay);
         a.send_at(&sa, dst, &[4; 64], later)?;
         // Relay receives ping, lookup, then WG forwarding. Discard the first
         // two control requests to simulate packet loss.
@@ -1206,16 +1756,377 @@ mod tests {
         assert_eq!(source, addr(&r)?);
         assert!(b.inbound(&sb, source, &relayed, later)?.is_some());
         control(&mut a, &sa, later)?;
-        assert_eq!(a.peers[&b.me].direct, Some(true));
+        assert_eq!(a.peers[&b.me].stats.selected, Mode::Direct);
+        let row = stats::test_row(&a, later);
+        assert_eq!(row["switch_total"], 3);
+        assert_eq!(row["direct"]["tx_bytes_total"], 157);
+        assert_eq!(row["relay"]["tx_bytes_total"], 157);
+        assert_eq!(row["probes"]["reply_total"], 2);
+        assert_eq!(row["relay_contact_age_ms"], 6000.0);
         b.tick(&sb, START + BIND_LIFE)?;
         assert!(b.peers[&a.me].route.is_none());
         Ok(())
     }
 
     #[test]
+    #[ignore = "requires loopback UDP sockets"]
+    fn probes_timeout_once_and_rekey_cancels_pending_probe() -> Result<()> {
+        let (sa, sb, relay) = (socket()?, socket()?, socket()?);
+        let mut p = Paths::new(
+            addr(&relay)?,
+            A,
+            [1; 32],
+            &network()?,
+            PathPolicy::RelayAllowed,
+        )?;
+        p.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
+        let peer = p.peers.get_mut(&identity(B)).unwrap();
+        let route = peer.route.as_mut().unwrap();
+        route.set_candidate(Some(addr(&sb)?), START, &mut peer.stats.probes);
+        p.tick(&sa, START)?;
+        let (_, probe) = read(&sb)?;
+        let mut echo = Frame::parse(&probe).unwrap();
+        echo.kind = ECHO;
+        std::mem::swap(&mut echo.src, &mut echo.dst);
+        echo.send(&sb, addr(&sa)?, &Zeroizing::new(PROOF))?;
+        let end = START + PROBE_INTERVAL;
+        control(&mut p, &sa, end)?; // Correct response, missed the deadline.
+        p.tick(&sa, end)?;
+        p.tick(&sa, end)?;
+        let row = stats::test_row(&p, end);
+        assert_eq!(row["probes"]["sent_total"], 2);
+        assert_eq!(row["probes"]["timeout_total"], 1);
+        assert_eq!(row["probes"]["response_ratio"], 0.0);
+        assert!(row["probes"]["rtt_ms"].is_null());
+        p.set_key(
+            B,
+            Zeroizing::new([8; 32]),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
+        let row = stats::test_row(&p, end);
+        assert_eq!(row["probes"]["cancelled_total"], 1);
+        assert_eq!(row["probes"]["timeout_total"], 1);
+        assert!(row["probes"]["response_ratio"].is_null());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires loopback UDP sockets"]
+    fn mtu_direct_requires_matching_ack_and_restarts_after_candidate_change() -> Result<()> {
+        use rustix::net::sockopt::{ip_mtu_discover, set_ip_mtu_discover, Ipv4PathMtuDiscovery};
+        let (sa, sb, relay) = (socket()?, socket()?, socket()?);
+        let key = Zeroizing::new([6; 32]);
+        let mut a = Paths::new(
+            addr(&relay)?,
+            A,
+            [1; 32],
+            &network()?,
+            PathPolicy::RelayAllowed,
+        )?;
+        a.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            Some(key.clone()),
+            None,
+            START + BIND_LIFE,
+        )?;
+        let id = identity(B);
+        let peer = a.peers.get_mut(&id).unwrap();
+        let route = peer.route.as_mut().unwrap();
+        route.set_candidate(Some(addr(&sb)?), START, &mut peer.stats.probes);
+        route.direct_until = START + DIRECT_LIFE;
+        peer.next_probe = START + DIRECT_LIFE;
+        set_ip_mtu_discover(&sa, Ipv4PathMtuDiscovery::DONT)?;
+        a.tick(&sa, START)?;
+        assert_eq!(ip_mtu_discover(&sa)?, Ipv4PathMtuDiscovery::DONT);
+        let (_, bytes) = read(&sb)?;
+        assert_eq!(bytes.len() + 28, 729);
+        assert!(valid(&bytes, &key));
+        assert!(!valid(&bytes, &Zeroizing::new(PROOF)));
+        let request = Frame::parse(&bytes).unwrap();
+        assert_eq!(request.kind, 16);
+        const CAP: [u8; 2] = 1433u16.to_be_bytes();
+        const BASE: [u8; 2] = 729u16.to_be_bytes();
+        let mut reply = Frame {
+            src: id,
+            dst: a.me,
+            kind: 17,
+            seq: 1,
+            nonce: request.nonce,
+            body: &BASE,
+        };
+        let ack = reply.encode(&mut [0; MAX_PACKET], &key)?.to_vec();
+        let mut wrong = ack.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let mut invalid = vec![wrong];
+        reply.kind = 19; // ACK for the other path
+        invalid.push(reply.encode(&mut [0; MAX_PACKET], &key)?.to_vec());
+        reply.kind = 17;
+        reply.body = &CAP;
+        invalid.push(reply.encode(&mut [0; MAX_PACKET], &key)?.to_vec());
+        reply.body = &BASE;
+        reply.nonce[0] ^= 1;
+        invalid.push(reply.encode(&mut [0; MAX_PACKET], &key)?.to_vec());
+        for packet in invalid {
+            assert!(a.inbound(&sa, addr(&sb)?, &packet, START)?.is_none());
+        }
+        a.inbound(&sa, addr(&sa)?, &ack, START)?;
+        a.tick(&sa, START)?;
+        let row = stats::test_row(&a, START);
+        assert!(row["path_mtu_bytes"].is_null());
+        assert_eq!(row["mtu_discovery"]["direct"]["ack_total"], 0);
+        for _ in 0..2 {
+            assert!(a.inbound(&sa, addr(&sb)?, &ack, START)?.is_none());
+        }
+        a.tick(&sa, START)?;
+        let row = stats::test_row(&a, START);
+        assert_eq!(row["mtu_discovery"]["direct"]["ack_total"], 1);
+        assert_eq!(row["path_mtu_bytes"], 729);
+        assert_eq!(row["probes"]["reply_total"], 0);
+        let t = START + RETRY;
+        a.tick(&sa, t)?;
+        let (_, cap) = read(&sb)?;
+        assert_eq!(cap.len() + 28, 1433);
+        reply.nonce = Frame::parse(&cap).unwrap().nonce;
+        reply.seq = 2;
+        reply.body = &CAP;
+        let late = reply.encode(&mut [0; MAX_PACKET], &key)?.to_vec();
+        a.inbound(&sa, addr(&sb)?, &late, t + RETRY)?;
+        a.tick(&sa, t + RETRY)?;
+        let row = stats::test_row(&a, t + RETRY);
+        assert_eq!(row["path_mtu_bytes"], 729);
+        assert_eq!(row["mtu_discovery"]["direct"]["timeout_total"], 1);
+        let peer = a.peers.get_mut(&id).unwrap();
+        peer.route
+            .as_mut()
+            .unwrap()
+            .set_candidate(None, t + RETRY, &mut peer.stats.probes);
+        a.tick(&sa, t + RETRY)?;
+        let row = stats::test_row(&a, t + RETRY);
+        assert!(row["mtu_discovery"]["direct"]["confirmed_outer_bytes"].is_null());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires loopback UDP sockets"]
+    fn mtu_relay_requires_end_to_end_proof_and_never_counts_as_data() -> Result<()> {
+        let (sa, sb, r) = (socket()?, socket()?, socket()?);
+        let mut d = directory()?;
+        let mut a = Paths::new(addr(&r)?, A, [1; 32], &network()?, PathPolicy::RelayOnly)?;
+        let mut b = Paths::new(addr(&r)?, B, [2; 32], &network()?, PathPolicy::RelayOnly)?;
+        register(&mut d, &r, &mut a, &sa)?;
+        register(&mut d, &r, &mut b, &sb)?;
+        let key = Zeroizing::new([6; 32]);
+        let expires = START + BIND_LIFE;
+        a.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            Some(key.clone()),
+            None,
+            expires,
+        )?;
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            None,
+            Some(key.clone()),
+            None,
+            expires,
+        )?;
+        a.tick(&sa, START)?;
+        dispatch(&mut d, &r, START)?;
+        let (from, request) = read(&sb)?;
+        assert_eq!(request.len() + 28, 729);
+        assert_eq!(request[4], mtu::DELIVERY_DF);
+        assert!(b.inbound(&sb, from, &request, START)?.is_none());
+        dispatch(&mut d, &r, START)?;
+        let (_, response) = read(&sa)?;
+        assert_eq!(response.len() + 28, 216);
+        let ack = Frame::parse(&response).unwrap().body;
+        assert!(valid(ack, &key));
+        let mut damaged = ack.to_vec();
+        damaged[HEADER] ^= 1;
+        wrap_delivery(&mut a, &sa, b.me, &damaged, START)?;
+        a.tick(&sa, START)?;
+        assert!(stats::test_row(&a, START)["path_mtu_bytes"].is_null());
+        for _ in 0..2 {
+            wrap_delivery(&mut a, &sa, b.me, ack, START)?;
+        }
+        a.tick(&sa, START)?;
+        let row = stats::test_row(&a, START);
+        assert_eq!(row["path_mtu_bytes"], 729);
+        assert_eq!(row["mtu_discovery"]["relay"]["ack_total"], 1);
+        assert_eq!(row["mtu_discovery"]["direct"]["sent_total"], 0);
+        assert_eq!(row["relay"]["tx_packets_total"], 0);
+        assert_eq!(row["probes"]["reply_total"], 0);
+        let restart = START + CLIENT_LIFE;
+        a.tick(&sa, restart)?;
+        let row = stats::test_row(&a, restart);
+        assert!(row["mtu_discovery"]["relay"]["confirmed_outer_bytes"].is_null());
+        assert_eq!(row["mtu_discovery"]["relay"]["ack_total"], 1);
+        Ok(())
+    }
+
+    // A directory can wrap any bytes in a new authenticated DELIVERY.
+    // It cannot create a matching peer proof or reopen an old sequence.
+    fn wrap_delivery(
+        receiver: &mut Paths,
+        socket: &UdpSocket,
+        src: Id,
+        body: &[u8],
+        now: Duration,
+    ) -> Result<()> {
+        let session = receiver.session.as_ref().unwrap();
+        let frame = Frame {
+            kind: DELIVERY,
+            src,
+            dst: receiver.me,
+            body,
+            nonce: session.token,
+            seq: session.rx.high + 1,
+        };
+        let mut buf = [0; MAX_PACKET];
+        let packet = frame.encode(&mut buf, &receiver.ticket)?;
+        assert!(receiver
+            .inbound(socket, receiver.server, packet, now)?
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires loopback UDP sockets"]
+    fn relay_rtt_requires_a_fresh_end_to_end_echo_and_never_enables_direct() -> Result<()> {
+        let (sa, sb, r) = (socket()?, socket()?, socket()?);
+        let mut d = directory()?;
+        let mut a = Paths::new(addr(&r)?, A, [1; 32], &network()?, PathPolicy::RelayOnly)?;
+        let mut b = Paths::new(addr(&r)?, B, [2; 32], &network()?, PathPolicy::RelayOnly)?;
+        register(&mut d, &r, &mut a, &sa)?;
+        register(&mut d, &r, &mut b, &sb)?;
+        let key = Zeroizing::new([6; 32]);
+        let expires = START + BIND_LIFE;
+        a.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            Some(key.clone()),
+            None,
+            None,
+            expires,
+        )?;
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            Some(key.clone()),
+            None,
+            None,
+            expires,
+        )?;
+        a.tick(&sa, START)?;
+        dispatch(&mut d, &r, START)?;
+        let (src, received) = read(&sb)?;
+        assert_eq!(received.len(), 2 * usize::from(ENVELOPE));
+        let request = Frame::parse(&received).unwrap().body;
+        assert!(b.inbound(&sb, src, &received, START)?.is_none());
+        dispatch(&mut d, &r, START)?;
+        let (src, response) = read(&sa)?;
+        assert_eq!(response.len(), received.len());
+        assert_eq!(src, addr(&r)?);
+        let echo = Frame::parse(&response).unwrap().body;
+        assert!(valid(echo, &key));
+        assert!(!valid(echo, &a.ticket));
+
+        // A new valid outer tag never suffices for a mismatched, reflected,
+        // malformed or tampered inner response. These must not consume the
+        // expected sequence or disturb the live nonce.
+        wrap_delivery(&mut a, &sa, b.me, request, START)?;
+        let mut corrupt = echo.to_vec();
+        corrupt[HEADER] ^= 1;
+        wrap_delivery(&mut a, &sa, b.me, &corrupt, START)?;
+        for case in 0..6 {
+            let mut wrong = Frame::parse(echo).unwrap();
+            match case {
+                0 => wrong.nonce[0] ^= 1,
+                1 => wrong.src = a.me,
+                2 => wrong.dst = b.me,
+                3 => wrong.kind = ECHO,
+                4 => wrong.body = &[1],
+                _ => wrong.seq = 0,
+            }
+            let mut buf = [0; MAX_PACKET];
+            wrap_delivery(&mut a, &sa, b.me, wrong.encode(&mut buf, &key)?, START)?;
+        }
+        assert_eq!(stats::test_row(&a, START)["relay_probes"]["reply_total"], 0);
+        let now = START + Duration::from_millis(75);
+        wrap_delivery(&mut a, &sa, b.me, echo, now)?;
+        wrap_delivery(&mut a, &sa, b.me, echo, now)?;
+        let row = stats::test_row(&a, now);
+        assert_eq!(row["relay_probes"]["reply_total"], 1);
+        assert_eq!(row["relay_probes"]["rtt_ms"], 75.0);
+        assert_eq!(row["relay_probe_control"]["tx_bytes_total"], 186);
+        assert_eq!(row["relay"]["tx_bytes_total"], 0);
+        assert_eq!(row["probes"]["sent_total"], 0);
+        assert_eq!(row["comparison"]["reason"], "relay_only");
+        assert!(row["comparison"]["candidate"].is_null());
+        assert_eq!(row["selected"], "relay");
+
+        // The peer replay window outlives a registration and duplicate key install.
+        let later = START + PROBE_INTERVAL;
+        b.session = Some(Session::new([8; 16], later));
+        b.set_key(
+            A,
+            Zeroizing::new(PROOF),
+            Some(key.clone()),
+            None,
+            None,
+            expires,
+        )?;
+        wrap_delivery(&mut b, &sb, a.me, request, later)?;
+        assert_eq!(
+            stats::test_row(&b, later)["relay_probe_control"]["tx_packets_total"],
+            1
+        );
+        a.tick(&sa, later)?;
+        wrap_delivery(&mut a, &sa, b.me, echo, later)?;
+        let end = later + PROBE_INTERVAL;
+        a.tick(&sa, end)?;
+        a.tick(&sa, end)?;
+        let row = stats::test_row(&a, end);
+        assert_eq!(row["relay_probes"]["sent_total"], 3);
+        assert_eq!(row["relay_probes"]["timeout_total"], 1);
+        a.set_key(
+            B,
+            Zeroizing::new([7; 32]),
+            Some(Zeroizing::new([8; 32])),
+            None,
+            None,
+            expires,
+        )?;
+        a.tick(&sa, end)?;
+        let row = stats::test_row(&a, end);
+        assert_eq!(row["relay_probes"]["sent_total"], 3);
+        assert_eq!(row["relay_probes"]["cancelled_total"], 1);
+        assert!(row["relay_probes"]["rtt_ms"].is_null());
+        assert!(row["relay_probes"]["response_ratio"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn restricts_candidates_and_malformed_packets() -> Result<()> {
         let server: Addr = "1.1.1.1:52200".parse()?;
-        let mut p = Paths::new(server, A, [1; 32], &network()?, false)?;
+        let mut p = Paths::new(server, A, [1; 32], &network()?, PathPolicy::RelayAllowed)?;
         let bound: Addr = "8.8.8.8:5000".parse()?;
         p.observed = Some("8.8.4.4:5001".parse()?);
         for candidate in [
@@ -1244,8 +2155,12 @@ mod tests {
             p.peers[&identity(B)].endpoint,
             bound
         ));
-        assert!(p.set_key(B, [1; 32], START).is_err());
-        assert!(p.set_key("unknown", PROOF, START).is_err());
+        assert!(p
+            .set_key(B, Zeroizing::new([1; 32]), None, None, None, START)
+            .is_err());
+        assert!(p
+            .set_key("unknown", Zeroizing::new(PROOF), None, None, None, START)
+            .is_err());
         for n in [
             0,
             1,
@@ -1269,7 +2184,13 @@ mod tests {
 
     #[test]
     fn limits_nonpublic_candidates_to_the_intended_scope() -> Result<()> {
-        let mut p = Paths::new("127.0.0.1:52200".parse()?, A, [1; 32], &network()?, false)?;
+        let mut p = Paths::new(
+            "127.0.0.1:52200".parse()?,
+            A,
+            [1; 32],
+            &network()?,
+            PathPolicy::RelayAllowed,
+        )?;
         let signed = p.peers[&identity(B)].endpoint;
         let any: Addr = "0.0.0.0:51101".parse()?;
         let public: Addr = "1.2.3.4:4000".parse()?;
@@ -1305,8 +2226,21 @@ mod tests {
 
     #[test]
     fn accepts_one_announcement_during_each_query_window() -> Result<()> {
-        let mut p = Paths::new("192.0.2.1:52200".parse()?, A, [1; 32], &network()?, false)?;
-        p.set_key(B, PROOF, START + BIND_LIFE)?;
+        let mut p = Paths::new(
+            "192.0.2.1:52200".parse()?,
+            A,
+            [1; 32],
+            &network()?,
+            PathPolicy::RelayAllowed,
+        )?;
+        p.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
         let peer = p.peers.get_mut(&identity(B)).unwrap();
         let route = peer.route.as_mut().unwrap();
         route.next_query = START + RETRY;
@@ -1321,21 +2255,51 @@ mod tests {
 
     #[test]
     fn peers_keep_their_probe_budget_when_candidates_or_keys_change() -> Result<()> {
-        let mut p = Paths::new("192.0.2.1:52200".parse()?, A, [1; 32], &network()?, false)?;
-        p.set_key(B, PROOF, START + BIND_LIFE)?;
+        let mut p = Paths::new(
+            "192.0.2.1:52200".parse()?,
+            A,
+            [1; 32],
+            &network()?,
+            PathPolicy::RelayAllowed,
+        )?;
+        p.set_key(
+            B,
+            Zeroizing::new(PROOF),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
         let id = identity(B);
         let peer = p.peers.get_mut(&id).unwrap();
         let route = peer.route.as_mut().unwrap();
-        route.set_candidate(Some("198.51.100.4:54000".parse()?), START);
-        route.challenge = Some([5; 16]);
+        route.set_candidate(
+            Some("198.51.100.4:54000".parse()?),
+            START,
+            &mut peer.stats.probes,
+        );
+        peer.stats.probes.sent();
+        route.challenge = Some(([5; 16], START));
         route.direct_until = START + DIRECT_LIFE;
         peer.next_probe = START + PROBE_INTERVAL;
         assert!(peer.echo_limit.allows(START, 1));
-        route.set_candidate(Some("198.51.100.4:54001".parse()?), START);
+        route.set_candidate(
+            Some("198.51.100.4:54001".parse()?),
+            START,
+            &mut peer.stats.probes,
+        );
         assert!(route.direct(START).is_none());
         assert!(route.challenge.is_none());
+        assert_eq!(peer.stats.probes.snapshot(START)["cancelled_total"], 1);
         assert_eq!(peer.next_probe, START + PROBE_INTERVAL);
-        p.set_key(B, [10; 32], START + BIND_LIFE)?;
+        p.set_key(
+            B,
+            Zeroizing::new([10; 32]),
+            None,
+            None,
+            None,
+            START + BIND_LIFE,
+        )?;
         let peer = p.peers.get_mut(&id).unwrap();
         assert_eq!(peer.next_probe, START + PROBE_INTERVAL);
         assert!(!peer.echo_limit.allows(START, 1));

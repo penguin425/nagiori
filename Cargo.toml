@@ -4,7 +4,7 @@ resolver = "2"
 [package]
 name = "nagiori"
 description = "Experimental self-hosted WireGuard mesh VPN with signed policies, optional hybrid post-quantum key exchange, and local approval for new access."
-version = "0.4.1"
+version = "0.5.0-rc.1"
 license = "MIT"
 repository = "https://github.com/penguin425/nagiori"
 edition = "2021"
@@ -34,6 +34,7 @@ hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 tempfile = "3"
+nagiori-packet = { path = "crates/packet" }
 nagiori-trust = { path = "crates/trust" }
 nagiori-policy = { path = "crates/policy" }
 nagiori-wire = { path = "crates/wire" }
@@ -48,7 +49,7 @@ strip = "debuginfo"
 nagiori-net = { path = "crates/net" }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["time","fs","process","thread","event"] }
+rustix = { version = "1", features = ["time","fs","process","thread","event","net"] }
 
 [target.'cfg(any(target_os="macos", target_os="windows"))'.dependencies]
 ipnet = "2"

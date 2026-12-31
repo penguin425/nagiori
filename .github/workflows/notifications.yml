@@ -1,6 +1,7 @@
 name: Notification sync
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -29,5 +30,15 @@ jobs:
         run: |
           cargo build --locked --features openssl/vendored
           cargo test --locked --features openssl/vendored --bin nagiori sync::
+      - name: Test one-time enrollment over mTLS with the Worker and SQLite
+        run: python3 -B -u tests/enrollment.py target/debug/nagiori
+      - name: Test the owner and publisher consoles with the local Worker
+        run: python3 -B -u tests/management.py target/debug/nagiori
+      - name: Test organization roles, device reports and MFA over loopback mTLS
+        run: |
+          python3 -B -u tests/organizations.py target/debug/nagiori
+          python3 -B -u tests/management_mfa.py target/debug/nagiori
       - name: Test HTTPS and WebSocket delivery on loopback
         run: python3 -B -u tests/notification_sync.py target/debug/nagiori --worker
+      - name: Start and stop the disposable lab with Miniflare
+        run: make dev-test

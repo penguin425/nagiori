@@ -169,7 +169,7 @@ function renderInfo() {
   $('map-count').textContent = countLabel(net.nodes.length, 'device') + ' · ' + countLabel(groups().length, 'group');
   const warnings = [];
   if (expired) warnings.push('The saved configuration has expired.');
-  if (data.local_policy_accepted === false) warnings.push('Access changes need approval on this device.');
+  if (data.local_policy_accepted === false) warnings.push('Access or path changes need approval on this device.');
   message('warning',warnings.join(' '));
   const [mode,signature,exchange] = profile();
   const approved = data.local_policy_accepted;
@@ -187,6 +187,11 @@ function renderInfo() {
     ['Network',data.name],['Generation',data.generation],
     ['Expires',dateText(expiry(),true),'','mono'],
     ['Time zone',Intl.DateTimeFormat().resolvedOptions().timeZone],
+    ...(data.path_policy ? [['Signed path policy', data.path_policy], ['Payload version', data.payload_version]] : []),
+    ...(data.peer_relay ? [
+      ['Authorized peer relay', data.peer_relay.node],
+      ['Signed relay limit', data.peer_relay.bytes_per_second.toLocaleString('en-US') + ' B/s'],
+    ] : []),
     ['Local approval',el('span','badge ' + (approved == null ? '' : approved ? 'allow' : 'pending'),localStatus)],
   ]);
   $('digest').textContent = data.digest;

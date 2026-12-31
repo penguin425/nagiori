@@ -2,8 +2,8 @@
 //! A replacement generation drops the entire collection of worker handles,
 //! so a late completion can never install a key into a newer engine.
 use super::{
-    tls::{Key, Session},
-    Config, SUITE,
+    tls::{Negotiated, Session},
+    Config, PathPolicy, SUITE,
 };
 use crate::{runtime::boot, store::Store};
 use anyhow::{ensure, Context, Result};
@@ -50,7 +50,7 @@ impl Write for Timed {
 struct Job {
     started: Duration,
     target: Option<String>,
-    handle: JoinHandle<Result<(String, Key, Key)>>,
+    handle: JoinHandle<Result<Negotiated>>,
 }
 struct Slot {
     endpoint: SocketAddrV4,
@@ -73,7 +73,15 @@ pub struct Rotator {
     next: Duration,
 }
 impl Rotator {
-    pub fn new(store: &Store, net: &Network, access: Option<crate::relay::Access>) -> Result<Self> {
+    pub fn new(
+        store: &Store,
+        net: &Network,
+        access: Option<crate::relay::Access>,
+        compare_paths: bool,
+        discover_mtu: bool,
+        adaptive_fec: bool,
+        peer_options: crate::relay::path::PeerOptions,
+    ) -> Result<Self> {
         let a = store.data.accepted.as_ref().context("missing checkpoint")?;
         let cfg = Config::parse(&a.snapshot.manifest.payload)?;
         ensure!(cfg.network == *net, "wrong auto network");
@@ -82,10 +90,19 @@ impl Rotator {
             cfg.relay == access.as_ref().map(|a| a.server),
             "signed relay changed; restart required"
         );
-        let paths = access
+        // Re-evaluate the newly verified policy on every generation. Access
+        // stores only the local restriction, never a previous signed choice.
+        let policy = cfg
+            .path_guard()
+            .policy
+            .effective(access.as_ref().is_some_and(|a| a.only), compare_paths);
+        let mut paths = access
             .as_ref()
-            .map(|a| crate::relay::path::Paths::new(a.server, local, *a.secret, net, a.only))
+            .map(|a| crate::relay::path::Paths::new(a.server, local, *a.secret, net, policy))
             .transpose()?;
+        if let Some(paths) = &mut paths {
+            paths.configure_peer_relay(cfg.peer_relay.as_ref(), peer_options)?;
+        }
         let pq = store.data.pq.as_ref().context("missing v3 profile")?;
         let binding = Sha256::digest(serde_json::to_vec(&(
             SUITE,
@@ -94,7 +111,13 @@ impl Rotator {
             &pq.owner_key,
         ))?)
         .into();
-        let session = Arc::new(Session::new(net, local, &*store.auth_seed(net)?, binding)?);
+        let mut session = Session::new(net, local, &*store.auth_seed(net)?, binding)?;
+        session.peer_relay = paths.as_ref().is_some_and(|p| p.peer_relay_enabled());
+        session.discover_mtu = discover_mtu && paths.is_some();
+        session.adaptive_fec = adaptive_fec && paths.is_some();
+        session.compare_paths =
+            (compare_paths || policy == PathPolicy::Adaptive) && paths.is_some();
+        let session = Arc::new(session);
         let mut slots = BTreeMap::new();
         let mut sources = BTreeSet::new();
         for n in &net.nodes {
@@ -152,7 +175,16 @@ impl Rotator {
                 slot.busy = false;
                 slot.due = now + RETRY;
             }
-            let Ok(Ok((id, key, probe))) = job.handle.join() else {
+            let Ok(Ok(Negotiated {
+                id,
+                key,
+                probe,
+                relay_probe,
+                mtu_probe,
+                peer_relay,
+                fec,
+            })) = job.handle.join()
+            else {
                 if let Some(id) = job.target {
                     let slot = self.slots.get_mut(&id).context("unknown target")?;
                     if now >= slot.next_warning {
@@ -174,7 +206,14 @@ impl Rotator {
             }
             engine.install_psk(&id, key, expires)?;
             if let Some(paths) = &mut self.paths {
-                paths.set_key(&id, *probe, expires)?;
+                let keys = crate::relay::path::PathKeys {
+                    probe,
+                    relay_probe,
+                    mtu_probe,
+                    peer_key: peer_relay,
+                    fec,
+                };
+                paths.install_keys(&id, keys, expires)?;
             }
             slot.due = now + self.interval;
             slot.expiry = Some(expires);

@@ -410,6 +410,28 @@ fn authenticate(
     Ok((renewal_key, hex::encode(Sha256::digest(&message))))
 }
 
+/// Authenticate the current v3 manifest before deriving an enrollment
+/// binding. This does not verify or issue a lease.
+pub fn verified_auto_hash(
+    m: &Manifest,
+    network: &str,
+    owner_pub: &[u8; 32],
+    now: u64,
+    owner_pq: &str,
+) -> Result<String> {
+    let (_, digest) = authenticate(
+        m,
+        network,
+        owner_pub,
+        now,
+        Some(Pin {
+            suite: Suite::Dsa87,
+            key: owner_pq,
+        }),
+    )?;
+    Ok(digest)
+}
+
 /// Issue at most one day of validity, clipped to the remaining delegation.
 /// The issuer must independently restrict issuance to its latest generation.
 /// Never release a lease until verification and durable state update succeed.

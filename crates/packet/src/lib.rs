@@ -2,10 +2,12 @@
 //!
 //! Use a single table for both directions. The caller binds addresses to peer
 //! keys, checks policy validity on every packet, and clears the table before
-//! changing policy generation. No TUN offloads or WireGuard padding here.
+//! changing policy generation. The filter expects no TUN offloads or WireGuard
+//! padding. The separate MTU planner budgets for padding on the outer path.
 #![forbid(unsafe_code)]
 
 mod ipv4;
+pub mod mtu;
 mod tcp;
 
 use std::collections::{BTreeSet, HashMap};

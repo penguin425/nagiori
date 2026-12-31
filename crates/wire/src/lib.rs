@@ -245,6 +245,27 @@ impl Engine {
         key: Zeroizing<[u8; 32]>,
         expires: Duration,
     ) -> Result<()> {
+        self.install(id, key, expires, None)
+    }
+
+    /// Preserve the verified NAT mapping during idle periods using
+    /// WireGuard's built-in persistent keepalive on this peer only.
+    pub fn install_direct_psk(
+        &mut self,
+        id: &str,
+        key: Zeroizing<[u8; 32]>,
+        expires: Duration,
+    ) -> Result<()> {
+        self.install(id, key, expires, Some(10))
+    }
+
+    fn install(
+        &mut self,
+        id: &str,
+        key: Zeroizing<[u8; 32]>,
+        expires: Duration,
+        keepalive: Option<u16>,
+    ) -> Result<()> {
         let auto = self
             .automatic
             .as_mut()
@@ -268,7 +289,7 @@ impl Engine {
             auto.secret.clone(),
             peer.public,
             Some(*key),
-            None,
+            keepalive,
             auto.next_index,
             None,
         ));

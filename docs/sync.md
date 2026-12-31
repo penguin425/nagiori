@@ -2,7 +2,9 @@
 
 **English** · [日本語](sync.ja.md)
 
-**Version scope.** This guide covers the Worker and client in this source revision. The v0.4.1 release predates these checks. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+**Version scope.** Use the Worker and clients from the same v0.5.0-rc.1 source. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+
+For [signed path policies](paths.md#signed-path-policy), upgrade the Worker, signer, renewal authority and all nodes before distributing a version 4 or 5 payload. The v3 envelope, mTLS and polling protocol stay the same. A pending path expansion blocks activation and signed connection requests even on retry. Inspect `previous_path`, `path_policy`, `peer_relay`, `relay` and `path_approval_required` in the node review. Measurements stay on the nodes and generate no Worker calls or D1 writes.
 
 A node behind NAT can fetch signed configuration updates and connection requests over an outbound connection to the control API. It needs no inbound port for the API. For example, an `admin` node on the road can tell a home `server` that it wants to connect on TCP port 22.
 
@@ -19,6 +21,8 @@ The Worker never receives VPN traffic or private signing keys. **Cloudflare and 
 
 ## Test locally
 
+Run [`make dev`](development.md) from the source root to try the consoles, signed sync and notifications with disposable credentials. Run `make dev-test` for an automated check. Both use Miniflare on loopback and leave any deployed Worker and D1 untouched.
+
 Build the client and Worker from the same source revision. The Worker lives in `control/`, which the platform-specific binary archives omit. For a tagged version, use the **Source code** archive on [GitHub Releases](https://github.com/penguin425/nagiori/releases).
 
 Run these commands from the repository root. In addition to the [build prerequisites](../README.md), install Node.js 24, Python 3 and the OpenSSL command-line tools. The local tests require no Cloudflare account.
@@ -29,7 +33,7 @@ cargo build --locked
 python3 -B tests/notification_sync.py target/debug/nagiori --worker
 ```
 
-The Node.js tests use in-memory SQLite and local fixtures to check authentication, publication, notification queues and session expiry. The Python test runs the CLI against a loopback server with temporary certificates. It exercises mTLS, notifications, reconnection, fallback to polling, tampered signatures, rollback attempts and permission increases. With `--worker`, it also checks that the Worker's JavaScript verifier accepts a manifest, lease and connection request signed by the Rust CLI.
+The Node.js tests use in-memory SQLite and local fixtures to check authentication, publication, notification queues and session expiry. They also check concurrent invitation use, pending access restrictions, approval, rejection and client revocation. The Python test runs the CLI against a loopback server with temporary certificates. It exercises mTLS, notifications, reconnection, fallback to polling, tampered signatures, rollback attempts and permission increases. With `--worker`, it also checks that the Worker's JavaScript verifier accepts a manifest, lease and connection request signed by the Rust CLI.
 
 On Linux with Python 3.12 or later and the [network namespace test prerequisites](auto.md), you can also test live updates and shutdown. Run as an unprivileged user.
 
@@ -42,7 +46,11 @@ Only one of the three nodes syncs through the control API. The test publishes a 
 
 ## Set up Cloudflare
 
-Each D1 database serves exactly one network. Give each network its own Worker and hostname as well. Never share a deployment across tenants. Follow the [manual enrollment procedure](auto.md) to join a v3 network and verify both owner public keys through a separate channel.
+These commands set up **one Worker for one network**. Use the [manual procedure](auto.md) to establish the initial v3 network. Verify both owner public keys through a separate channel. Reapply [schema.sql](../control/schema.sql) to **every** D1 database before upgrading, including legacy deployments. For a single-network Worker leave `tenant_identity` empty.
+
+To share a Worker across organizations, follow [organization setup (G04)](organizations.md) instead. Each network needs its own HTTPS hostname, D1 binding, pinned owner keys and client certificate issuer. The Worker matches the origin and Cloudflare's verified issuer key identifier (`certIssuerSKI`) to the configured network and checks the database identity. A missing or mismatched binding prevents access.
+
+To add another node with [a single-use invitation (G01)](enrollment.md), provision its own CA-verified mTLS leaf certificate and private key first. **Do not add the applicant to the SQL below.** An unregistered client may submit a signed application and check its own status. The Worker cannot issue certificates or approve membership. The offline owner must sign both the new manifest and a grant binding the application to it.
 
 1. Make a working copy of `control/` outside version control. The examples use `lab` as the `NETWORK_ID`. Choose `wrangler.toml` for polling or `wrangler.ws.toml` to add WebSocket notifications. Deploy only one configuration because both use the same Worker name.
 2. Enable [Cloudflare client certificate validation](https://developers.cloudflare.com/ssl/client-certificates/) and TLS 1.3 on the dedicated hostname. Give the renewal authority and each node a distinct mTLS certificate and private key. Keep these separate from VPN signing keys. The Worker checks certificate presentation, verification, revocation and the SHA-256 fingerprint using `request.cf.tlsClientAuth`. It ignores identity headers supplied by the client.
@@ -95,17 +103,35 @@ npx wrangler@4.173.1 deploy --config "$cfg" --dry-run
 npx wrangler@4.173.1 deploy --config "$cfg"
 ```
 
-Disable redirects and response rewriting on the API hostname. Have the registered publisher [publish a current snapshot](#publish-and-receive-updates) before starting clients. Confirm that enrolled nodes can fetch it and that unregistered and revoked test certificates are denied.
+Disable redirects and response rewriting on the API hostname. Have the registered publisher [publish a current snapshot](#publish-and-receive-updates) before starting clients. Confirm that enrolled nodes can fetch it and that unregistered and revoked test certificates cannot fetch it. For an invited node, `publish --enrollment` publishes the signed snapshot first and then submits the owner's grant. If activation fails, the snapshot can already be live. Check `join-status` before retrying.
 
 **Use `wrangler.local.toml` and `test/local.js` only for local tests.** They substitute a test header for mTLS authentication during local tests. Never deploy them or expose the local test server.
 
+### Publisher operations (G03)
+
+The [local publisher console](management.md) uses the configured mTLS origin. On single-network deployments the following endpoints require an active `publisher` certificate. In [organization mode](organizations.md), `viewer`, `operator` and `administrator` can also read the overview. Only `operator` and `administrator` among those three can disable API access. Both endpoints require a live verified snapshot at or above the configured generation floor for the pinned owner and network.
+
+- `GET /v1/admin` returns the generation, manifest hash, lease expiry and counts of active and disabled API credentials per current member. It lists up to 64 pending applications for this origin, including their proof fingerprints and deadlines. The summary excludes tokens, certificates and application documents.
+- `POST /v1/disable` checks the network, generation, manifest hash and member ID at the time of the write. It disables all active API credentials for that member and requests a WebSocket recheck when enabled. A stale review or a device with no active credentials returns HTTP 409. Refresh the summary and check the current state before retrying.
+
+Disabling API access leaves pending applications and signed VPN membership unchanged. To remove a device, publish the owner’s signed removal. The D1 trigger `retire_removed_members` disables manual and invited registrations for removed members in the publication transaction. Re-adding the same ID never reactivates those registrations.
+
 ## Upgrade and recovery
 
-1. Isolate the service from nodes and pause publication. Before restoring any backup, independently confirm the owner keys, highest generation, manifest hash, current lease and revocations. Set the generation minimum accordingly. If you cannot establish the current state, keep the service offline.
-2. Use the new source, lockfile and settings above. Reapply `schema.sql` to the intended D1 database. It preserves `clients` and creates `verified_snapshots` and `verified_notices`. Reconcile **every** client role, fingerprint and revocation with independent records. Never copy the legacy `snapshots` or `notices` rows into the new tables.
-3. After a rollback, use a fresh database if the restored contents are uncertain. Apply the schema, rebuild the client list from trusted records and leave the verified tables empty. Check that `MIN_GENERATION` still matches the external record, raise it if needed and redeploy.
-4. Allow only the publisher to republish from the verified renewal state. Renew the lease first if needed. Check the signed snapshot against independent records before reconnecting nodes.
-5. Upgrade the clients without discarding their state. Preserve both replay history files. If the entire state directory was rolled back or both histories were lost, independently check the node's generation, approvals and revocations. With a trusted clock, keep it isolated for at least 180 seconds after the last possible delivery so older requests expire. Waiting cannot restore the node's configuration checkpoint.
+### Migrate a v0.4.1 network to v0.5.0-rc.1
+
+1. **Pause writes and isolate the API.** Drain existing sessions. Save a consistent D1 backup, Worker configuration and bindings, and protected copies of the signing, renewal and node state. Independently confirm the owner keys, highest accepted generation, manifest hash, current lease, membership and revoked certificates. Keep these records outside D1.
+2. **Update D1 first.** Use the RC's [setup instructions](#set-up-cloudflare) and lockfile. Apply [`control/schema.sql`](../control/schema.sql) to each existing D1 before switching the Worker. Skip database creation and the sample client inserts. Existing registrations remain in `clients`. Reconcile every fingerprint, role and revocation against independent records and disable retired credentials. The new removal trigger only covers future changes. Leave `tenant_identity` empty for a single network. Never copy legacy `snapshots` or `notices` into `verified_snapshots` or `verified_notices`.
+3. **Switch the Worker while isolated.** Check the D1 binding, hostname and `NETWORK_ID`. Pin `OWNER_KEYS` from the independently verified owner public keys. Set `MIN_GENERATION` to the highest confirmed generation. Use the matching polling or WebSocket configuration. Upgrade the signer and renewal tools, then admit only the publisher. [Republish](#publish-and-receive-updates) from trusted renewal state, renewing the lease first if necessary. Check the resulting generation, manifest hash and lease against the independent record.
+4. **Restore client access in stages.** Upgrade nodes in place, keeping their accepted state, approvals and any existing `notifications.dat` and `notifications-backup.dat`. Run `sync --once` on one enrolled node and confirm that an unregistered and a revoked test certificate cannot fetch the snapshot. Check continuous sync separately if using WebSockets. Reopen the API only after these checks pass. Wait for all tools and nodes to support the new path policies before signing a v4 or v5 payload.
+
+### If migration fails or state rolls back
+
+Keep the service isolated if any check fails. Reverting the Worker alone can expose stale legacy rows. Restoring an old D1 backup can re-enable revoked credentials. Preserve the failed state, reconcile all later decisions and republish the latest verified configuration using the matching Worker and schema. Never lower the generation floor to accept an older backup. API isolation does not stop peers with live VPN leases.
+
+- **Organization mode.** Follow the [checkpoint and quarantine procedure](recovery.md). Record a trusted checkpoint while the network is current. Before reopening, verify the restored copy, database identity, team roles, MFA requirement, external recovery pin and each route's `min_generation`. Reconcile revocations after the checkpoint separately. Use bootstrap SQL only on fresh databases.
+- **Uncertain database.** Rebuild in a fresh database from independent records, leaving verified snapshots and notices empty until publication. Recover each invited node's approved enrollment record together with its client registration or leave that credential disabled. A client row alone loses the binding to the approved VPN keys. If invitation history is uncertain, stop issuing invitations and keep enrollment closed until outstanding invitations expire. Reconcile pending requests before reopening.
+- **Lost node history.** If the entire state directory rolled back or both replay files were lost, independently check the node's generation, approvals and revocations. With a trusted clock, keep it isolated for at least 180 seconds after the last possible delivery so older requests expire. Waiting cannot restore the node's configuration checkpoint.
 
 ## Publish and receive updates
 
@@ -126,6 +152,16 @@ Store a configuration file in a trusted directory on each host. This example is 
 - Set `cert` to a PEM chain with the client's leaf certificate first. The PEM private key in `key` must be readable without a prompt. On Unix, the account running nagiori must own the key file and set its mode to `0600`. On Windows, restrict read access to that account on a local filesystem. Protect the configuration file against unauthorized edits too.
 - Set `ca` to a PEM bundle of CAs trusted to verify the **control API's server certificate**. An explicit bundle replaces OpenSSL's default trust sources. Omitting the setting uses OpenSSL defaults. An explicit bundle is recommended because release binaries may lack access to the OS certificate store.
 - To enable immediate notifications on a node, set `notifications` to `websocket`. Set `interval_seconds` between 5 and 120. The client adds a random delay of less than 10% of the interval to spread out polls. Restart the process after changing certificates or settings.
+
+For networks requiring [management MFA](organizations.md), set `"admin_token_file": "admin.jwt"` in each management or publisher configuration. Obtain a short-lived access token from the external provider for that exact origin and mTLS certificate. Save the raw token in a private file and replace it atomically when renewed. The client rereads the file on each management request. Omit this setting from node configurations.
+
+### Optional device reports (G05)
+
+In organization mode only, add `"report_status": true` to the node's sync JSON to report acceptance of each verified snapshot. The default is off. After local acceptance, the node sends the snapshot ETag to `POST /v1/applied` over mTLS. The service checks the active member and current lease, then keeps the latest report per node. A new lease at the same generation has a different ETag. Repeating a report with the same certificate and ETag preserves the original timestamp. Disabling that certificate removes its report.
+
+Continuous sync retries an outstanding report after a transient error, and a newer accepted snapshot replaces the pending report. With reporting enabled, `sync --once` can return an error after local acceptance if the service did not confirm the report. HTTP 401 or 403 stops sync. A report records the device's claim about a configuration. It grants no access, extends no lease and cannot prove that VPN traffic is flowing. Treat missing reports as unknown.
+
+### Publish and sync
 
 Use the Rust CLI to publish snapshots and submit requests. The Worker accepts unambiguous UTF-8 JSON, including compact and pretty-printed CLI output. It rejects duplicate fields and numeric spellings that change when reserialized. Preserve the original bytes because the snapshot ETag includes whitespace.
 
@@ -161,12 +197,12 @@ To apply updates to a live VPN, stop the standalone `sync` process and add `--sy
 |---|---|
 | No changes | The ETag for `GET /v1/sync` covers the snapshot ETag and the recipient's pending requests. After checking the certificate, enrollment and current membership, the Worker returns HTTP 304 for a match. The lease keeps its original expiration time. |
 | Publication | Before storing a snapshot, the Worker checks both Ed25519 and ML-DSA-87 signatures on the manifest against the pinned owner keys. It checks both signatures on the lease using the renewal keys in that signed manifest. |
-| Deployment settings | Missing or malformed owner pins or generation limits can cause HTTP 503. The Worker rejects publication below `MIN_GENERATION` with HTTP 409. Verify the settings against independent records before retrying. |
+| Deployment settings | Missing or malformed owner pins or generation limits can cause HTTP 503. The Worker rejects publication below the configured generation floor with HTTP 409. Verify the settings against independent records before retrying. |
 | First sync or changed configuration | The node fetches the full document with `GET /v1/snapshot`. It independently checks the signatures, network, generation and validity period before processing notifications. |
 | Expanded access | The node saves the highest generation and a copy for review, then stops. [Review and approve the changes](auto.md) on each affected endpoint before restarting. Revocations alone require no approval. |
 | HTTP 401 or 403 from the API | Denial of a sync or snapshot fetch stops the sync process and any VPN running with that sync. If only WebSocket access fails, HTTPS polling continues. |
 | Network failure or invalid response | An initial fetch failure prevents startup. A running client retries with increasing delays. An existing VPN can continue only while the signed configuration, lease and traffic keys remain valid. |
-| Lost node | Set `active=0` for all of its certificates in the D1 `clients` table, revoke those certificates, then sign and distribute a generation that removes the node. Confirm that each peer applies the change and disconnects. Revocation may take time to reach offline nodes. |
+| Lost node | Disable API access in the [publisher console](management.md) or set `active=0` for all its certificates in D1 `clients`. Revoke the certificates with the CA and publish a signed generation that removes the node. Confirm that each peer applies the change and disconnects. Revocation may take time to reach offline nodes. |
 
 ### WebSocket lifetime
 
@@ -182,6 +218,6 @@ The Worker permits up to 16 pending requests per recipient, 4 per sender–recip
 
 ## Estimate costs
 
-With 16 nodes polling every 60 seconds, expect about **23,040 scheduled requests per day** before accounting for the random delay. Each HTTP 304 counts as one request. Budget separately for initial fetches, configuration changes, notifications, retries and WebSocket reconnects. D1 counts rows read separately from HTTP requests. Regular polls perform no database writes.
+With 16 nodes polling every 60 seconds, expect about **23,040 scheduled requests per day** before accounting for the random delay. Each HTTP 304 counts as one request. Budget separately for initial fetches, configuration changes, notifications, retries and WebSocket reconnects. D1 counts rows read separately from HTTP requests. Regular polls perform no database writes. Include a D1 identity lookup on each request. If reporting is enabled, budget an extra request for each new accepted snapshot, including lease renewals, plus retries and restarts. The Worker stores the latest report separately from polling.
 
 Budget CPU time for JavaScript ML-DSA verification. Measure it on your Workers plan with representative snapshot sizes and request volumes before deployment. Include WebSocket reconnects and idle checks. Monitor [Workers](https://developers.cloudflare.com/workers/platform/pricing/), [D1](https://developers.cloudflare.com/d1/platform/pricing/) and [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/) usage. Apply rate limits on the dedicated hostname as needed.

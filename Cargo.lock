@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "nagiori"
-version = "0.4.1"
+version = "0.5.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -960,6 +960,7 @@ dependencies = [
  "ipnet",
  "ml-kem",
  "nagiori-net",
+ "nagiori-packet",
  "nagiori-policy",
  "nagiori-trust",
  "nagiori-wire",
@@ -986,6 +987,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ipnet",
+ "nagiori-packet",
  "serde",
  "serde_json",
 ]

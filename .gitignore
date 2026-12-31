@@ -28,3 +28,17 @@ Thumbs.db
 **/notifications-backup.dat
 **/*.p12
 **/*.pfx
+
+# Local diagnostics can contain node identities and traffic metadata.
+*.prom
+*.log
+
+# Private enrollment inputs and approval records.
+*.invite
+**/invite*.json
+**/application*.json
+**/grant*.json
+*.csr
+*.jwt
+/control/generated/
+/control/registry.json

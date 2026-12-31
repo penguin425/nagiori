@@ -13,7 +13,7 @@ use openssl::{
 use std::{
     io::{self, Read, Write},
     net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs},
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -46,6 +46,8 @@ type Resolution = SyncSender<io::Result<Vec<SocketAddr>>>;
 
 #[derive(Clone)]
 pub(super) struct Client {
+    pub(super) fingerprint: String,
+    pub(super) admin_token_file: Option<PathBuf>,
     tls: SslConnector,
     authority: String,
     host: String,
@@ -54,7 +56,7 @@ pub(super) struct Client {
 
 // Require a bare origin. Keep the port and brackets for Host, strip them for
 // DNS, SNI and the certificate check. Never silently discard URI userinfo.
-fn origin_parts(origin: &str) -> Result<(String, String, u16)> {
+pub(super) fn origin_parts(origin: &str) -> Result<(String, String, u16)> {
     ensure!(
         origin.len() <= 300 && origin.starts_with("https://"),
         "expected HTTPS origin"
@@ -177,6 +179,8 @@ impl Client {
         tls.set_private_key(&private)?;
         tls.check_private_key()?;
         Ok(Self {
+            admin_token_file: None,
+            fingerprint: hex::encode(leaf.digest(openssl::hash::MessageDigest::sha256())?),
             tls: tls.build(),
             dns: resolver(host.clone(), port)?,
             host,
@@ -213,7 +217,38 @@ impl Client {
         etag: Option<&str>,
         limit: usize,
     ) -> Result<Response> {
-        let request = make_request(&self.authority, path, post, etag)?;
+        let mut request = make_request(&self.authority, path, post, etag)?;
+        if let Some(file) = &self.admin_token_file {
+            // Only attach a short-lived access token to administrative
+            // requests at this configured origin. No redirects or cookies.
+            ensure!(
+                matches!(
+                    path,
+                    "/v1/admin"
+                        | "/v1/disable"
+                        | "/v1/reject"
+                        | "/v1/enroll"
+                        | "/v1/role"
+                        | "/v1/retire"
+                        | "/v1/publish"
+                ) || path.starts_with("/v1/joins/"),
+                "administrative credentials cannot be used for this request"
+            );
+            let raw = Zeroizing::new(store::read_secret_file(file)?);
+            let jwt = std::str::from_utf8(&raw)?.trim_end_matches(['\r', '\n']);
+            ensure!(
+                (1..=8192).contains(&jwt.len())
+                    && jwt.split('.').count() == 3
+                    && jwt
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                "invalid administrative access token"
+            );
+            let value = Zeroizing::new(format!("Bearer {jwt}"));
+            let mut auth = header::HeaderValue::from_bytes(value.as_bytes())?;
+            auth.set_sensitive(true);
+            request.headers_mut().insert(header::AUTHORIZATION, auth);
+        }
         exchange(
             &mut self.connect()?,
             request,

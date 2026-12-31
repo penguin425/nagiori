@@ -4,44 +4,60 @@
 
 nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes automatically rotate shared keys using hybrid post-quantum key exchange. In relay mode, nodes behind NAT try a direct path and fall back to your own relay for encrypted traffic.
 
+**[v0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)** adds single-use invitations, role-based management consoles and signed path policies. Try the [local demo](#try-the-management-consoles-locally) or read the [changelog](CHANGELOG.md).
+
 **For isolated testing only.** The key exchange and additional authentication used in v3 have not been independently audited. Keep production networks and sensitive data out of the test environment.
 
 [Downloads](https://github.com/penguin425/nagiori/releases) · [Verify a release](docs/release.md) · [Security reports](SECURITY.md) · [Design](docs/nagiori-design.md) · [PDF](docs/nagiori-design.pdf) · [Test results](docs/verification.md)
 
-**Upgrading sync from v0.4.1?** That release uses the earlier Worker and D1 schema. Deploying the updated sync service from `main` requires a [migration](docs/sync.md#upgrade-and-recovery). Pin the owner keys, set the minimum generation, apply the schema and republish a verified snapshot before reconnecting nodes.
+**Upgrading sync from v0.4.1?** Follow the [migration guide](docs/sync.md#upgrade-and-recovery). Apply the RC schema to each D1 database before switching the Worker. Check the owner keys, minimum generation and revocations against independent records, then republish a verified snapshot before reconnecting nodes.
 
 ## How nagiori compares
 
 In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.
 
-| Feature | [nagiori 0.4.1 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| Feature | [nagiori 0.5.0-rc.1 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
-| Configuration | Manual enrollment, then [signed sync](docs/sync.md) or file delivery | Managed coordination service | Hosted or self-hosted management server |
+| Configuration | Manual setup, then [single-use invitations](docs/enrollment.md) for new devices. [Signed sync](docs/sync.md) or file delivery | Managed coordination service | Hosted or self-hosted management server |
 | Access control | First matching allow or deny rule. Nodes approve new access locally | [Grants and ACLs](https://tailscale.com/docs/features/access-control/grants/grants-explained) combine matching permissions | Policies between groups |
-| Relay fallback | [Self-hosted relay](docs/relay.md) requires TCP and UDP | [Peer relay or DERP](https://tailscale.com/docs/reference/connection-types) | [Relay service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) |
+| Relay fallback | [Self-hosted relay](docs/relay.md) uses TCP and UDP. An optional [peer relay](docs/paths.md#peer-relay) forwards encrypted data | [Peer relay or DERP](https://tailscale.com/docs/reference/connection-types) | [Relay service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) |
 | Post-quantum key exchange | P-384 + ML-KEM-1024 required | X25519 + ML-KEM-768 automatically [when both peers run v1.106 or later](https://tailscale.com/docs/concepts/post-quantum-cryptography) | [Experimental](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23) X25519 + ML-KEM-1024 |
 | Peer lacks post-quantum support | Refuses the connection | Uses standard WireGuard | Falls back to classical exchange unless strict mode is enabled |
 | Platforms | Traffic tested on Linux. [Windows x64 and macOS 13+](docs/desktop.md) builds available, pending on-device tests | Linux, Windows, macOS, iOS, Android | Linux, Windows, macOS, iOS, Android |
 
-This comparison reflects public documentation and source code as of December 16, 2026. The nagiori column assumes **v3 with `--pq auto`**. Omitting `--pq` selects v1, which lacks post-quantum key exchange and local approval for new access.
+The Tailscale and NetBird columns reflect their public documentation and source code as of December 16, 2026. The nagiori column assumes **v3 with `--pq auto`**. Omitting `--pq` selects v1, which lacks post-quantum key exchange and local approval for new access.
 
 [TailRemote](https://github.com/LewisOrton/tailremote) provides browser-based remote desktop access over an existing LAN or VPN.
 
 ## What still needs a relay?
 
-In v0.4.1, manually enrolled v3 nodes can [fetch signed updates and connection requests](docs/sync.md) over outbound HTTPS. A request only notifies the recipient. In [relay mode](docs/relay.md), peers behind NAT can send encrypted data directly over UDP, but they still use the TCP relay for initial key exchange and every key rotation.
+Enrolled v3 nodes can [fetch signed updates and connection requests](docs/sync.md) over outbound HTTPS. A request only notifies the recipient. In [relay mode](docs/relay.md), peers behind NAT can send encrypted data directly over UDP, but they still use the TCP relay for initial key exchange and every key rotation.
+
+The RC also offers [experimental direct key exchange (G09)](docs/direct.md) for one explicitly selected pair on a signed `direct-only` network. A self-hosted observer helps the peers find each other behind compatible IPv4 NATs. They then exchange and rotate keys directly and carry WireGuard traffic on the same UDP socket. The observer can stop after setup. A changed mapping requires a fresh start.
 
 Design Rev. 0.5 lists the remaining work on [management and configuration (G01–G06)](docs/nagiori-design.md#gap-list) and [connectivity (G07–G12)](docs/nagiori-design.md#connection-gaps). Chapters 28–32 describe the proposed design. The [acceptance tests (T11–T20)](docs/nagiori-design.md#acceptance-tests) include establishing a direct path and rotating keys without a relay.
 
+## Try the management consoles locally
+
+On Linux or macOS, install the [development tools](docs/development.md). The demo needs the full source tree. If you already have the RC checkout, run just `make dev` from its root.
+
+```sh
+git clone --branch v0.5.0-rc.1 --depth 1 https://github.com/penguin425/nagiori.git
+cd nagiori
+make dev
+```
+
+When `nagiori dev ready` appears, open the full **Administrator** URL on the same computer. The `demo/lab` network has three devices and a pending application from `tablet`. You can [approve it with the Owner and Publisher consoles](docs/development.md#approve-the-pending-tablet). Keep the URLs private. They contain session credentials.
+
+Miniflare runs the Worker, D1 and WebSocket notifications locally with temporary mTLS certificates. No Cloudflare account or domain is required. The lab exercises management and sync without opening a VPN tunnel. Press Ctrl+C to remove it. Each run starts fresh.
+
 ## Get started on Linux
 
-Download and unpack a [release](https://github.com/penguin425/nagiori/releases) or build from source. Run the examples from the `nagiori` directory.
+Download and unpack the [Linux RC archive](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1) or build from the source checkout above. Run the examples from the `nagiori` directory.
 
 A source build requires stable Rust, Cargo, a C toolchain, pkg-config, and OpenSSL 3.5 or later with development headers (`libssl-dev` on Debian). The following build links to the system's `libssl.so.3` and `libcrypto.so.3`. To bundle OpenSSL as the release builds do, install Perl and make, then add `--features vendored-openssl` to the build command.
 
 ```sh
-git clone https://github.com/penguin425/nagiori.git
-cd nagiori
 cargo build --release --locked
 install -Dm755 target/release/nagiori bin/nagiori
 bin/nagiori --version
@@ -81,7 +97,17 @@ Open the URL on the same machine. It contains a credential, so keep it private. 
 | [v2 `--pq required`](docs/post-quantum.md) | Manual ML-KEM-768 provisioning. Ed25519 and ML-DSA-65 sign configurations | None |
 | v1 `--pq disabled` (default) | Standard WireGuard and Ed25519 | None |
 
-In v3, `auto` means automatic key rotation. Nodes refuse to downgrade for an incompatible peer. To change profiles, enroll again in a new state directory. Distribute signed files manually for v1, v2, and the first v3 configuration.
+In v3, `auto` means automatic key rotation. Nodes refuse to downgrade for an incompatible peer. To change profiles, enroll again in a new state directory. Distribute signed files manually for v1 and v2. Bootstrap the first v3 members [manually](docs/auto.md).
+
+The RC supports [single-use invitations (G01)](docs/enrollment.md) for adding a node to an existing v3 network. Provision a dedicated mTLS client certificate and key first. Leave the certificate unregistered. The node generates its VPN keys locally and applies with `join`. The offline owner verifies the application fingerprint and signs the next generation. The new node reviews and approves its initial access before connecting.
+
+In the [local management consoles (G03)](docs/management.md), the offline owner issues invitations, verifies applications and signs additions or removals. In a separate session the publisher can reject requests, publish signed changes and disable a device’s API access. Each affected node still approves new permissions locally.
+
+[Organization management (G04)](docs/organizations.md) lets several networks share a Worker. Each network has its own hostname, D1 database, client certificate issuer and owner keys. Team members can view or operate the service without a signing key. Each network can require certificate-bound MFA tokens from an external identity provider for all management roles, including publishers.
+
+For [rollout and recovery (G05)](docs/sync.md#upgrade-and-recovery), nodes can report which configuration they accepted. Operators can [quarantine one network, verify a D1 export and raise rollback protection after revocation](docs/recovery.md). **Reapply the D1 schema before upgrading any Worker**, including single-network deployments.
+
+[Verify the signed release provenance](docs/release-verification.md) before installation and [check interface and route cleanup](docs/platform-check.md) in an isolated lab. The v0.4.1 archives predate the signing workflow.
 
 ### Receive configuration updates and connection requests behind NAT
 
@@ -93,9 +119,20 @@ Both endpoints check access policies. The receiving node verifies the signed req
 
 | Goal | How it works |
 |---|---|
-| Connect nodes behind NAT | [Set up a relay](docs/relay.md) for 2–16 v3 nodes over IPv4. Use an MTU of 1280 or less and allow outbound TCP and UDP. |
+| Check direct reachability without a relay | Run [`observer` and `nat-check`](docs/traversal.md) to verify reciprocal UDP connectivity behind compatible IPv4 NATs. This provisional G08 check does not start a VPN. |
+| Connect one pair without a relay | Use the experimental [`up --nat-peer`](docs/direct.md) on both nodes with a signed `direct-only` policy. There is no automatic migration or relay fallback. |
+| Connect nodes behind NAT with a relay | [Set up a relay](docs/relay.md) for 2–16 v3 nodes over IPv4. Use an MTU of 1280 or less and allow outbound TCP and UDP. |
 | Keep traffic flowing after a direct path fails | Relay mode checks the direct path every two seconds and falls back six seconds after the last response. Use `--relay-only` to disable direct probes. |
+| Share a node’s uplink | [Peer Relay](docs/paths.md#peer-relay) lets one node designated by the owner opt in to forwarding encrypted traffic under a shared limit. The operator relay remains in use for key exchange and fallback. |
 | Test a desktop build | [Windows uses Wintun and macOS uses utun](docs/desktop.md). Install the signed Wintun DLL separately on Windows. |
+
+For [local path diagnostics](docs/paths.md#local-path-diagnostics), use `up --path-stats` to record direct RTT and size counters by path, or `path-mtu --outer-mtu 1400` to check the MTU budget offline. Add `--compare-paths` on both v3 endpoints with a signed relay to measure peer RTT through the relay and compare it with direct RTT. The recommendation is advisory.
+
+Before enabling a [signed path policy](docs/paths.md#signed-path-policy), upgrade the Worker, clients and renewal tools. Older clients reject the new fields. In the auto profile, the owner can sign with `--path-policy adaptive --relay IP:PORT` to let each sender switch to a healthier relay while a direct path still works. On a node, `--compare-paths` keeps direct-first behavior and reports candidates only. Existing configurations keep their current behavior.
+
+On Linux MSP1 networks, add `--discover-mtu` to both nodes to try [experimental path MTU discovery](docs/paths.md#discover-the-path-mtu). Each sender records the sizes acknowledged over direct and relayed paths. Signed `adaptive` mode can favor a path that carries the full configured size.
+
+To try [Adaptive FEC](docs/paths.md#adaptive-fec), add `--adaptive-fec` on both MSP1 nodes. This experiment can recover one missing encrypted packet per group on direct and operator relay paths. It adds traffic during loss and is off by default.
 
 ## Test three nodes with real traffic
 
@@ -234,7 +271,7 @@ On Linux, `nagiori up` runs in the foreground with a TUN device on standard inpu
 
 The [test report](docs/verification.md) and [operations guide](docs/operations.md) describe coverage, trust assumptions, expiration, and revocation.
 
-Open work includes automatic enrollment, multi-tenant management, path setup triggered by a connection request, standard STUN/TURN interoperability, HTTPS relaying when UDP is unavailable, DNS integration, IPv6, path MTU discovery, and signing or publishing from the console. Independent security review and performance benchmarks are still pending.
+Open work includes automatic issuance of client certificates, production validation of tenant isolation, path setup triggered by a connection request, standard STUN/TURN interoperability, HTTPS relaying when UDP is unavailable, DNS integration, IPv6 and cross-platform path MTU discovery. Independent security review and performance benchmarks are still pending.
 
 ## Contributing and license
 

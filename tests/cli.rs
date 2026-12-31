@@ -30,6 +30,56 @@ fn fixture() -> tempfile::TempDir {
     base
 }
 
+#[test]
+fn path_stats_require_a_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    for option in [
+        "--path-stats",
+        "--compare-paths",
+        "--discover-mtu",
+        "--adaptive-fec",
+    ] {
+        let args = ["up", "--state", "node", "--snapshot", "s", option];
+        assert!(invoke(dir.path(), &args, false).contains("--ticket"));
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn path_mtu_calculates_msp1_budget_without_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (outer, maximum, fits) in [
+        ("1500", Some(1280), true),
+        ("1433", Some(1280), true),
+        ("1432", Some(1264), false),
+        ("1400", Some(1232), false),
+        ("729", Some(576), false),
+        ("728", None, false),
+    ] {
+        let args = ["path-mtu", "--outer-mtu", outer];
+        let budget: Value = serde_json::from_str(&invoke(dir.path(), &args, true)).unwrap();
+        assert_eq!(budget["measured"], false);
+        assert_eq!(budget["overhead_bytes"], 153);
+        assert_eq!(budget["required_outer_mtu"], 1433);
+        assert_eq!(budget["max_inner_mtu"], serde_json::json!(maximum));
+        assert_eq!(budget["fits"], fits);
+    }
+    let args = ["path-mtu", "--outer-mtu", "1400", "--inner-mtu", "1233"];
+    let budget: Value = serde_json::from_str(&invoke(dir.path(), &args, true)).unwrap();
+    assert_eq!(budget["padding_bytes"], 15);
+    assert_eq!(budget["required_outer_mtu"], 1401);
+    assert_eq!(budget["fits"], false);
+    let args = ["path-mtu", "--outer-mtu", "1400", "--inner-mtu", "1232"];
+    let budget: Value = serde_json::from_str(&invoke(dir.path(), &args, true)).unwrap();
+    assert_eq!(budget["fits"], true);
+    for invalid in ["575", "1281"] {
+        let args = ["path-mtu", "--outer-mtu", "1500", "--inner-mtu", invalid];
+        invoke(dir.path(), &args, false);
+    }
+    invoke(dir.path(), &["path-mtu", "--outer-mtu", "0"], false);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
 fn json(p: &Path) -> Value {
     serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
 }

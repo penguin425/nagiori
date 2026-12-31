@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>nagiori | Device access</title>
+  <link rel="stylesheet" href="/manage.css">
+  <script src="/manage.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true">
+          <g fill="none" stroke-width="3.7" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M6 28V12L20 4L34 12V28L20 36Z" stroke="#122c47"/>
+            <path d="M6 12L20 20L34 12M20 20V36" stroke="#0aa99e"/>
+          </g>
+          <circle cx="20" cy="20" r="4.1" fill="#0aa99e"/>
+          <g fill="#122c47"><circle cx="6" cy="12" r="3.5"/><circle cx="34" cy="12" r="3.5"/><circle cx="20" cy="36" r="3.5"/></g>
+        </svg>
+        nagiori
+      </div>
+      <span id="role" class="badge">Local console</span>
+      <span id="timer"></span>
+      <button id="refresh">Refresh</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="alert" role="alert" hidden></div>
+    <div id="content" hidden>
+      <div class="heading">
+        <div>
+          <div class="eyebrow" id="network"></div>
+          <h1 id="heading">Device access</h1>
+        </div>
+        <div class="actions" id="actions"></div>
+      </div>
+      <section id="facts" aria-label="Network summary"></section>
+      <p id="status" role="status"></p>
+      <nav id="sections" aria-label="Access management" hidden>
+        <button aria-controls="membership">Devices</button>
+        <button aria-controls="team">Team access</button>
+        <button aria-controls="history">Audit log</button>
+      </nav>
+      <div id="membership">
+        <section class="panel" id="queue" hidden>
+          <div class="section-heading"><h2>Pending applications</h2><span class="count" id="pending"></span></div>
+          <div id="applications"></div>
+        </section>
+        <section class="panel">
+          <div class="section-heading">
+            <h2>Devices</h2><span class="count" id="members"></span>
+            <input id="filter" type="search" aria-label="Filter devices" placeholder="Filter by device, IP or group">
+          </div>
+          <div id="devices"></div>
+        </section>
+        <p class="note" id="reports" hidden>Device reports are optional. Current means the reported snapshot matched the published snapshot at refresh. Reports cannot confirm tunnel activity.</p>
+        <p class="note" id="guidance"></p>
+      </div>
+      <div id="team" hidden>
+        <section class="panel">
+          <div class="section-heading">
+            <h2>Team access</h2><span class="count" id="team-count"></span>
+            <div id="team-actions"></div>
+          </div>
+          <div id="admins"></div>
+        </section>
+        <p id="team-note" class="note"></p>
+      </div>
+      <div id="history" hidden>
+        <section class="panel">
+          <div class="section-heading"><h2>Recent activity</h2><span class="count" id="event-count"></span></div>
+          <div id="audit"></div>
+        </section>
+        <p class="note">This log shows up to 64 recent management actions for this network. Times are local to this browser.</p>
+      </div>
+      <details>
+        <summary>Network details</summary>
+        <dl id="details"></dl>
+      </details>
+    </div>
+  </main>
+  <dialog aria-labelledby="title">
+    <form autocomplete="off">
+      <h2 id="title" tabindex="-1"></h2>
+      <div id="fields"></div>
+      <div id="error" role="alert" hidden></div>
+      <div class="actions" id="buttons"></div>
+    </form>
+  </dialog>
+</body>
+</html>

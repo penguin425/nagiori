@@ -66,9 +66,18 @@ pub struct Record {
     pub pq: Option<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_guard: Option<crate::auto::PathGuard>,
     pub node: Option<String>,
     pub accepted: Option<Accepted>,
     pub issued: Option<Manifest>,
+    /// Previous membership while the publisher is delivering a committed lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_base: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<crate::sync::enroll::Enrollment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_grant: Option<crate::sync::enroll::Grant>,
     ip_owners: BTreeMap<Ipv4Addr, String>,
 }
 
@@ -189,6 +198,19 @@ pub struct Identity {
     pub pq: Option<String>,
 }
 
+pub(crate) fn check_node_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 63
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid node name"
+    );
+    Ok(())
+}
+
 pub fn init(
     dir: &Path,
     role: Role,
@@ -197,6 +219,21 @@ pub fn init(
     node: Option<String>,
     mode: Mode,
     owner_pq: Option<&str>,
+) -> Result<Identity> {
+    init_with_enrollment(dir, role, network, owner, node, mode, owner_pq, None)
+}
+
+// Create even the first checkpoint with the enrollment gate in place.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_with_enrollment(
+    dir: &Path,
+    role: Role,
+    network: &str,
+    owner: Option<&str>,
+    node: Option<String>,
+    mode: Mode,
+    owner_pq: Option<&str>,
+    enrollment: Option<crate::sync::enroll::Enrollment>,
 ) -> Result<Identity> {
     ensure!(
         !network.is_empty()
@@ -211,15 +248,7 @@ pub fn init(
         "only node initialization requires --node"
     );
     if let Some(id) = &node {
-        ensure!(
-            !id.is_empty()
-                && id.len() <= 63
-                && id.as_bytes()[0].is_ascii_alphanumeric()
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-            "invalid node name"
-        );
+        check_node_id(id)?;
     }
     let mut secret = Zeroizing::new([0; 32]);
     OsRng
@@ -283,6 +312,7 @@ pub fn init(
     };
     let data = Record {
         guard: None,
+        path_guard: None,
         pq: profile,
         role,
         network: network.into(),
@@ -291,6 +321,9 @@ pub fn init(
         node,
         accepted: None,
         issued: None,
+        publication_base: None,
+        enrollment,
+        issued_grant: None,
         ip_owners: BTreeMap::new(),
     };
     create_dir(dir)?;
@@ -311,6 +344,14 @@ pub fn init(
         classical: public_key,
         pq: data.pq.map(|p| p.public_key),
     })
+}
+
+pub(crate) struct Membership<'a> {
+    grant: Option<(&'a str, &'a str)>,
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
+    platform::check_dir(path)
 }
 
 pub struct Store {
@@ -366,7 +407,7 @@ impl Store {
         let path = self.dir.join(format!("pair-{}", hex::encode(decode(ctx)?)));
         atomic(&path, prk, WriteMode::NewPrivate)
     }
-    fn pq_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>> {
+    pub(crate) fn pq_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>> {
         let seed = self.private::<32>(PQ_SECRET)?;
         let profile = self
             .data
@@ -436,6 +477,9 @@ impl Store {
         offers: Option<&Path>,
         rekey_seconds: Option<u64>,
         relay: Option<std::net::SocketAddrV4>,
+        path_policy: Option<crate::auto::PathPolicy>,
+        peer_relay: Option<crate::auto::PeerRelay>,
+        membership: Option<Membership<'_>>,
     ) -> Result<()> {
         net.validate()?;
         // The demonstration template intentionally has publicly known seeds.
@@ -454,6 +498,17 @@ impl Store {
                 "signing requires a newer generation and a valid clock"
             );
         }
+        let ttl = if membership.is_some() {
+            let previous = self
+                .data
+                .issued
+                .as_ref()
+                .context("missing enrollment baseline")?;
+            ensure!(time < previous.expires, "owner manifest expired");
+            ttl.min(previous.expires - time)
+        } else {
+            ttl
+        };
         let ed = self.secret(Role::Owner)?;
         let renewal = decode(renew_key)?;
         ensure!(
@@ -464,9 +519,19 @@ impl Store {
             self.data.auto() || relay.is_none(),
             "relay requires auto profile"
         );
+        ensure!(
+            self.data.auto() || (path_policy.is_none() && peer_relay.is_none()),
+            "path policy requires auto profile"
+        );
         let m = if self.data.auto() {
             ensure!(offers.is_none(), "v3 does not accept offline offers");
-            let payload = crate::auto::Config::encode(net, rekey_seconds.unwrap_or(120), relay)?;
+            let payload = crate::auto::Config::encode(
+                net,
+                rekey_seconds.unwrap_or(120),
+                relay,
+                path_policy,
+                peer_relay,
+            )?;
             nagiori_trust::sign_auto(
                 payload,
                 &self.data.network,
@@ -517,9 +582,53 @@ impl Store {
             "configuration too large to publish with a lease"
         );
 
+        // Commit the exact grant and manifest together so interrupted
+        // delivery can be resumed without repeating an approval.
+        self.data.issued_grant = membership
+            .and_then(|change| change.grant)
+            .map(|(id, fingerprint)| crate::sync::enroll::Grant::issue(self, &m, id, fingerprint))
+            .transpose()?;
         self.reserve(net)?;
         self.data.issued = Some(m);
         self.save()
+    }
+
+    // Invitation approval and removal both inherit the previous delegation.
+    // Bound the TTL at the signing timestamp inside issue, even across suspend.
+    pub(crate) fn issue_membership(
+        &mut self,
+        c: crate::auto::Config,
+        enrollment: Option<(&str, &str)>,
+    ) -> Result<()> {
+        ensure!(
+            self.data.role == Role::Owner && self.data.auto(),
+            "expected v3 owner"
+        );
+        let prev = self
+            .data
+            .issued
+            .as_ref()
+            .context("missing signed baseline")?;
+        ensure!(
+            prev.generation < 9_007_199_254_740_991,
+            "generation exhausted"
+        );
+        let generation = prev.generation + 1;
+        let renewal = prev.renew_pub.clone();
+        let pq = prev.renew_pq.clone();
+        self.issue(
+            &c.network,
+            generation,
+            &renewal,
+            30 * 86400,
+            pq.as_deref(),
+            None,
+            Some(c.rekey_seconds),
+            c.relay,
+            c.path_policy,
+            c.peer_relay,
+            Some(Membership { grant: enrollment }),
+        )
     }
 
     fn reserve(&mut self, net: &Network) -> Result<()> {
@@ -539,7 +648,12 @@ impl Store {
         Ok(())
     }
     pub fn validate(&self, snapshot: Snapshot) -> Result<(Accepted, Network)> {
-        let prior = self.data.accepted.as_ref().map(|a| &a.mark);
+        let prior = self
+            .data
+            .accepted
+            .as_ref()
+            .map(|a| &a.mark)
+            .or_else(|| self.data.enrollment.as_ref()?.verified.as_ref());
         let owner = decode(&self.data.owner_pub)?;
         let mark = if let Some(pq) = &self.data.pq {
             let verify = if pq.auto {
@@ -570,6 +684,15 @@ impl Store {
     }
 
     pub fn renew(&mut self, m: Manifest, ttl: u64) -> Result<()> {
+        self.renew_with_base(m, ttl, None)
+    }
+
+    pub(crate) fn renew_with_base(
+        &mut self,
+        m: Manifest,
+        ttl: u64,
+        base: Option<Manifest>,
+    ) -> Result<()> {
         let owner = decode(&self.data.owner_pub)?;
         let ed = self.secret(Role::Renew)?;
         let lease = if let Some(pq) = &self.data.pq {
@@ -594,6 +717,7 @@ impl Store {
         let s = Snapshot { manifest: m, lease };
         document(&s)?;
         let (a, net) = self.validate(s)?;
+        self.data.publication_base = base;
         self.commit(a, &net)
     }
     pub fn export(&self, out: &Path) -> Result<()> {

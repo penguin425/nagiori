@@ -147,7 +147,10 @@ impl Active {
         // A rejected expansion can advance the checkpoint without approval.
         // Only a network that exactly matches the local baseline is active.
         ensure!(
-            store.data.guard.as_ref() == Some(&net),
+            store.data.guard.as_ref() == Some(&net)
+                && store.data.path_approved(&crate::auto::Config::parse(
+                    &checked.snapshot.manifest.payload
+                )?),
             "network pending local approval"
         );
         let local = store.local(&net)?.to_owned();
@@ -218,6 +221,7 @@ pub(super) fn sign(state: &Path, peer: &str, protocol: &str, port: u16) -> Resul
     let current = Store::read(state)?;
     ensure!(
         current.guard == node.data.guard
+            && current.path_guard == node.data.path_guard
             && current.accepted.as_ref().map(|a| &a.mark)
                 == node.data.accepted.as_ref().map(|a| &a.mark),
         "state changed while signing, retry request"
@@ -431,7 +435,7 @@ mod tests {
     fn auto_request_requires_current_access_and_survives_restart() -> Result<()> {
         let base = tempfile::tempdir()?;
         let dir = base.path().join("request-lab");
-        crate::demo(&dir, None, Mode::Auto, None, None)?;
+        crate::demo(&dir, None, Mode::Auto, None, None, None, None)?;
         let mut admin = Store::open(&dir.join("admin"))?;
         let laptop = Store::open(&dir.join("laptop"))?;
         let mut receiver = Store::open(&dir.join("server"))?;

@@ -2,7 +2,9 @@
 
 [English](README.md) · **日本語**
 
-nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメッシュVPNです。v3 では量子耐性のある方式を組み合わせて通信鍵を自動更新します。NAT 配下では端末間の直接接続を試し、到達できない場合は自分で運用するサーバーが暗号化済みの通信を中継します。
+nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメッシュVPNです。v3 では量子耐性のある方式を組み合わせて通信鍵を自動更新します。中継モードでは NAT 配下の端末間で直接接続を試し、到達できない場合は自分で運用するサーバーが暗号化済みの通信を中継します。
+
+**[v0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)** では、ワンタイム招待、役割別の管理画面、署名済み経路方針を追加しました。[ローカルで管理画面を試す](#ローカルで管理画面を試す)手順と[変更履歴（英語）](CHANGELOG.md)を参照してください。
 
 [基本設計書](docs/nagiori-design.ja.md) · [設計書PDF](docs/nagiori-design.ja.pdf) · [管理画面](docs/console.ja.md) · [検証結果](docs/verification.ja.md)
 
@@ -10,38 +12,54 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 **隔離環境向けの検証版です。** 自動鍵交換と追加認証を組み合わせた手順は第三者監査を受けていません。実際の業務ネットワークや機密データには使用しないでください。
 
-**同期サービスを v0.4.1 から更新する場合**　v0.4.1 は旧版の Worker と D1 スキーマを使います。`main` の同期サービスに更新するには[移行作業](docs/sync.ja.md#更新と復旧)が必要です。所有者鍵の固定、世代の下限設定、スキーマの適用、検証済み設定の再配布を済ませてから端末を再接続してください。
+**同期サービスを v0.4.1 から更新する場合**　[移行手順](docs/sync.ja.md#更新と復旧)に従い、Worker を切り替える前に各 D1 データベースにリリース候補版のスキーマを適用します。所有者鍵、世代の下限、失効情報を独立した記録と照合し、検証済み設定を再配布してから端末を再接続してください。
 
 ## メッシュVPNの比較
 
 nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
 
-| 比較項目 | [nagiori 0.4.1・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| 比較項目 | [nagiori 0.5.0-rc.1・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
-| 管理と設定配布 | 初回は手動。以降は[署名済み設定を自動取得](docs/sync.ja.md)するか手動で配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
+| 管理と設定配布 | 初期構築後は[ワンタイム招待](docs/enrollment.ja.md)で端末を追加可能。[署名済み設定の同期](docs/sync.ja.md)または手動配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
 | アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
-| 直結できない場合 | [自前の中継](docs/relay.ja.md)を使用。TCP と UDP の両方が必要 | [Peer Relay または DERP](https://tailscale.com/docs/reference/connection-types) で中継 | [Relay Service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) で中継 |
+| 直結できない場合 | [自前の中継](docs/relay.ja.md)には TCP と UDP が必要。暗号化済みデータは[端末中継](docs/paths.ja.md#端末中継)も選択可能 | [Peer Relay または DERP](https://tailscale.com/docs/reference/connection-types) で中継 | [Relay Service](https://github.com/netbirdio/netbird#a-bit-on-netbird-internals) で中継 |
 | 量子耐性鍵交換 | P-384 ＋ ML-KEM-1024 が必須 | [両端が v1.106 以降](https://tailscale.com/docs/concepts/post-quantum-cryptography)で X25519 ＋ ML-KEM-768 を自動使用 | [実験機能](https://github.com/netbirdio/netbird/blob/e13290061ce1989f1ef418c4ea95a09c6f8d89b0/client/cmd/pqkem.go#L16-L23)で X25519 ＋ ML-KEM-1024 を選択可能 |
 | 相手が量子耐性鍵交換に未対応 | 接続を拒否 | 標準の WireGuard で接続 | 従来方式で接続。厳格モードでは拒否 |
 | 主な対応 OS | Linux で通信を検証。[Windows x64・macOS 13 以降](docs/desktop.ja.md)はビルドのみ | Linux、Windows、macOS、iOS、Android | Linux、Windows、macOS、iOS、Android |
 
-2026年12月16日時点の公開資料と実装に基づきます。nagiori の比較対象は **`--pq auto` を指定した v3** です。省略時は v1 で、量子耐性鍵交換と権限拡大時の端末承認は無効です。
+Tailscale と NetBird の欄は2026年12月16日時点の公開資料と実装に基づきます。nagiori の比較対象は **`--pq auto` を指定した v3** です。省略時は v1 で、量子耐性鍵交換と権限拡大時の端末承認は無効です。
 
 [TailRemote](https://github.com/LewisOrton/tailremote/blob/main/docs/i18n/README.ja.md) は、既存の LAN や VPN を通じてブラウザーから別の端末を操作するリモートデスクトップです。
 
 ## 中継サーバーが必要な場面
 
-v0.4.1 では、手動で登録した v3 端末が外向きの HTTPS 接続で[署名済み設定と接続要求を取得](docs/sync.ja.md)できます。接続要求は相手への通知に限られます。[中継モード](docs/relay.ja.md)では、NAT 配下の端末同士が暗号化したデータを UDP で直接送受信できても、初回の鍵交換とその後の鍵更新には毎回 TCP 中継が必要です。
+登録済みの v3 端末が外向きの HTTPS 接続で[署名済み設定と接続要求を取得](docs/sync.ja.md)できます。接続要求は相手への通知に限られます。[中継モード](docs/relay.ja.md)では、NAT 配下の端末同士が暗号化したデータを UDP で直接送受信できても、初回の鍵交換とその後の鍵更新には毎回 TCP 中継が必要です。
+
+リリース候補版では、署名済みの経路方針が `direct-only` の場合、明示的に選んだ1組の端末で[直接鍵交換（G09）](docs/direct.ja.md)を試せます。直結可能なIPv4 NAT配下で自前の観測サーバーを使って相手を見つけ、同じUDPソケットで端末間の鍵交換・更新とWireGuard通信を行います。接続確立後は観測サーバーを停止できます。NATの割り当てが変わったら再起動が必要です。
 
 基本設計書 Rev. 0.5 では、[管理と設定配布（G01〜G06）](docs/nagiori-design.ja.md#gap-list)と[接続と中継（G07〜G12）](docs/nagiori-design.ja.md#connection-gaps)の残課題を整理しました。第28〜32章に次期設計案を示し、[受入試験（T11〜T20）](docs/nagiori-design.ja.md#acceptance-tests)に中継なしでの直結と鍵更新を含めています。
 
+## ローカルで管理画面を試す
+
+Linux または macOS で[開発ツール](docs/development.ja.md)とソース一式を用意します。リリース候補版のソースを取得済みなら、そのルートで `make dev` だけを実行します。
+
+```sh
+git clone --branch v0.5.0-rc.1 --depth 1 https://github.com/penguin425/nagiori.git
+cd nagiori
+make dev
+```
+
+`nagiori dev ready` と表示されたら、同じ端末のブラウザーで **Administrator** の URL 全体を開きます。`demo/lab` に登録済みの端末が3台と、承認待ちの `tablet` が表示されます。[Owner と Publisher の画面で承認と配布](docs/development.ja.md#承認待ちの-tablet-を追加する)を試せます。URL には認証情報が含まれるため、共有しないでください。
+
+Miniflare と一時的な mTLS 証明書で、Worker、D1、WebSocket 通知をローカルで起動します。Cloudflare アカウントや独自ドメインは不要です。VPN トンネルを開かずに管理と設定同期を試せます。Ctrl+C で終了すると一時環境が削除され、次回は初期状態で起動します。
+
 ## Linuxでソースから始める
+
+[Linux 向けリリース候補版](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)のアーカイブを展開するか、上で取得したソースからビルドする。以下の例は `nagiori` ディレクトリで実行する。
 
 Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順でビルドした場合、実行時にOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。GitHub Releases の配布版と同様に OpenSSL を組み込む場合は、Perl と make を用意し、`cargo build` に `--features vendored-openssl` を追加する。
 
 ```sh
-git clone https://github.com/penguin425/nagiori.git
-cd nagiori
 cargo build --release --locked
 install -Dm755 target/release/nagiori bin/nagiori
 bin/nagiori --version
@@ -49,14 +67,25 @@ bin/nagiori --version
 
 旧版のコマンド名 `mesh` を `nagiori` に変更した。既存の状態ディレクトリ、鍵、署名済み設定はそのまま使える。既定の仮想インターフェース名は互換性のため `mesh0` を維持する。
 
-## 0.4.1で試せる操作
+## 端末の接続と経路の選択
 
 | 目的 | 実装と手順 |
 |---|---|
-| NAT配下の端末をつなぐ | [中継の準備とLinux試験](docs/relay.ja.md)を参照。v3の2〜16台、IPv4、MTU 1280以下。外向きのTCPとUDPが必要 |
+| 中継なしで直結の可否を確認する | [`observer` と `nat-check`](docs/traversal.ja.md)で、直結可能なIPv4 NAT配下の端末間の双方向UDP疎通を確認する。G08の仮確認のみでVPNは開始しない。 |
+| 中継なしで1組の端末をつなぐ | 所有者が経路方針を `direct-only` にして設定に署名し、両端末で実験機能の [`up --nat-peer`](docs/direct.ja.md)を指定する。経路の自動移行や中継への切替は行わない。 |
+| 中継を使ってNAT配下の端末をつなぐ | [中継の準備とLinux試験](docs/relay.ja.md)を参照。v3の2〜16台、IPv4、MTU 1280以下。外向きのTCPとUDPが必要 |
 | 直結が途切れたときに通信を続ける | 直結を2秒ごとに確認し、最後の応答から6秒で中継へ戻す。直接探索を止めるには `--relay-only` を指定 |
+| 参加端末に転送を任せる | [端末中継](docs/paths.ja.md#端末中継)では、所有者が署名済み設定で指定した1台が起動時に同意した場合に限り、上限付きで暗号化済みデータを転送する。鍵交換と予備経路には専用中継を使う。 |
 | 署名済み設定から権限変更を調べる | [管理画面](docs/console.ja.md)で構成・鍵の指紋を確認し、ルール変更後の許可・拒否の差分を確認して草案を保存 |
 | 別のOSで接続を試す | [WindowsはWintun、macOSはutun](docs/desktop.ja.md)を使用。Windowsの署名済みDLLは別途用意する |
+
+[経路診断](docs/paths.ja.md#端末での経路診断)では `up --path-stats` で直結RTTや経路別の送受信サイズを記録し、`path-mtu --outer-mtu 1400` で必要なMTUを計算する。中継を使うv3の両端末に `--compare-paths` を指定すると、直結と中継経由の端末間RTTを比較し、実際の経路を変えずに候補を記録する。
+
+[署名済み経路方針](docs/paths.ja.md#署名済み経路方針)を導入する前に、Worker、クライアント、更新ツールを更新する。旧版のクライアントは新しい項目を含む設定を拒否する。auto構成で所有者が `--path-policy adaptive --relay IP:PORT` を付けて署名すると、直結が有効な間も、品質が良い中継へ送信側ごとに切り替えられる。端末で `--compare-paths` を指定すると直結優先のまま候補だけを記録する。従来の設定の動作は変わらない。
+
+LinuxのMSP1構成では両端末に `--discover-mtu` を指定して実験機能の[経路MTUの自動探索](docs/paths.ja.md#経路mtuの自動探索)を有効にできる。直結と中継で相手に届いたサイズを方向別に記録する。署名済みの `adaptive` では、設定したサイズが届く経路を優先できる。
+
+実験機能の[適応型FEC](docs/paths.ja.md#適応型fec)を試すには、MSP1の両端末に `--adaptive-fec` を指定する。直結と専用中継でグループごとに暗号化済みパケット1個の欠損を復元できる。損失時は追加通信が発生する。既定では無効。
 
 Linuxでは次のコマンドで管理画面を試せる。表示されたURLは認証情報を含むため、自分の端末だけで開く。試験後はCtrl+Cで終了する。中継の起動やTUNの準備は不要。
 
@@ -68,7 +97,7 @@ bin/nagiori console --state "$lab/admin" --snapshot "$lab/snapshot.json"
 
 ![ローカル管理画面](docs/console.png)
 
-v0.4.1 の管理画面は英語表示。v0.4.0 の配布版には[日本語の管理画面](docs/console.ja.png)が含まれる。
+リリース候補版の管理画面は英語表示。
 
 ## 端末ごとの承認を試す
 
@@ -86,17 +115,27 @@ python3 -B tests/approval_demo.py bin/nagiori
 | [v2 `--pq required`](docs/post-quantum.ja.md) | ML-KEM-768の手動配布。Ed25519とML-DSA-65で設定に署名 | なし |
 | v1 `--pq disabled`（省略時） | 従来のWireGuardとEd25519 | なし |
 
-v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。v1・v2は引き続き手動で配布する。v3も初回は手動で配布する。
+v3の `auto` は通信鍵の自動更新を意味する。非対応の相手に旧方式で接続する動作はない。移行には別の状態ディレクトリでの新規登録が必要。v1・v2は引き続き手動で配布する。v3の初期メンバーは[手動で登録](docs/auto.ja.md)する。
+
+[ワンタイム招待（G01）](docs/enrollment.ja.md)で既存のv3ネットワークに端末を追加できる。専用のmTLSクライアント証明書と秘密鍵を事前に用意し、証明書は配布サーバーに未登録のままにする。新しい端末は `join` でVPN用の鍵を作成して申請する。所有者が申請の指紋を照合してオフラインで新世代に署名し、新しい端末でも初回の権限を確認・承認してから接続する。
+
+[ローカル管理画面（G03）](docs/management.ja.md)では、所有者がオフラインで招待を発行し、申請を確認して端末の追加・削除に署名できる。配布者は別のセッションで申請の拒否、署名済み変更の配布、端末のAPIアクセス停止を行う。新たに通信を許可するには、引き続き対象端末ごとの承認が必要。
+
+[組織管理（G04）](docs/organizations.ja.md)では、専用のホスト名、D1データベース、クライアント証明書の発行元、所有者鍵をネットワークごとに用意し、Workerを共用できる。閲覧や運用の担当者には署名鍵を渡す必要がない。ネットワークごとに、配布者を含む管理担当者全員に多要素認証（MFA）を必須にできる。外部の認証基盤がクライアント証明書に紐づくトークンを発行する。
+
+[配布状況の確認と復旧（G05）](docs/sync.ja.md#更新と復旧)では、各端末がどの設定を受理したかを任意で報告できる。[ネットワーク単位での隔離、D1の書き出し結果の照合、失効後の巻き戻し防止](docs/recovery.ja.md)にも対応する。**単一ネットワークの既存環境も、Workerの更新前にD1スキーマを再適用する。**
+
+リリース候補版の配布物は導入前に[署名付き来歴証明を検証](docs/release-verification.ja.md)し、隔離した試験環境で[インターフェースと経路の復元](docs/platform-check.ja.md)を確認できる。v0.4.1の配布物は署名対応前のもの。
 
 ### NAT配下で設定と接続要求を受け取る
 
 登録済みのv3端末から、Cloudflare Workers と D1 で運用する管理APIに相互TLSで接続できる。既定は定期取得で、Durable Objects は不要。WebSocketの即時通知を追加しても、切断中は定期取得が続く。接続要求は署名と両端のACLを確認して表示する。要求を受けただけでポートを開けたり、権限を追加したりすることはない。
 
-[設定と試験の手順](docs/sync.ja.md)では、VPNを起動せずに試せる `sync` と、起動中に更新を反映する `up --sync-config` を紹介する。VPNのデータ経路には引き続き固定接続か[中継モード](docs/relay.ja.md)を使う。
+[設定と試験の手順](docs/sync.ja.md)では、VPNを起動せずに試せる `sync` と、起動中に更新を反映する `up --sync-config` を紹介する。VPNのデータ経路には固定接続、[中継モード](docs/relay.ja.md)、または実験機能の[1組の端末での直結](docs/direct.ja.md)を使う。
 
 ## 3台での実通信試験
 
-Linux x86-64での検証手順。配布版には `bin/nagiori` を同梱。ソースから作る場合は後述のビルド後、`bin/nagiori` を `target/release/nagiori` に読み替える。
+Linux x86-64での検証手順。配布版には `bin/nagiori` を同梱。ソースからビルドした場合は上記の手順で `bin/nagiori` に配置する。
 
 必要なものは Python 3.12以上、iproute2、util-linux（unshare、setpriv）、/dev/net/tun、非特権ユーザー名前空間とネットワーク名前空間を利用できるLinux。通常ユーザーで実行する。
 
@@ -233,7 +272,7 @@ Linuxの `nagiori up` は、検証用ランチャーが用意したTUNを標準�
 - 署名と鍵管理は [nagiori-trust](crates/trust/src/lib.rs) と [ローカル状態](src/store.rs)、通信は [nagiori-wire](crates/wire/src/lib.rs) と [イベントループ](src/runtime.rs) が担当する。
 - [nagiori-policy](crates/policy/src/lib.rs) が新規フローのACLを評価し、[nagiori-packet](crates/packet/src/lib.rs) が両方向のフローを管理する。[nagiori-net](crates/net/src/lib.rs) はOS側を検査する。
 
-自動登録、複数組織を扱う管理サービス、接続要求による自動経路確立、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、経路MTU自動探索、管理画面からの署名・配布は未実装。外部監査と性能測定も未実施。
+クライアント証明書の自動発行、接続要求による自動経路確立、標準STUN・TURNとの相互運用、UDPを使えない環境でのHTTPS中継、DNS統合、IPv6、Linux以外での経路MTU探索は未実装。本番環境での組織分離の検証、外部監査、性能測定も未実施。
 
 ## ライセンス
 

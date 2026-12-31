@@ -4,9 +4,13 @@
 
 In the v0.4.1 experimental release, `--pq auto` lets each pair of nodes derive and periodically rotate a WireGuard preshared key (PSK). Administrators enroll the nodes, distribute the initial configuration and renew leases. After initial acceptance, you can [fetch signed configurations automatically and receive connection requests](sync.md). Each affected node must also approve changes that expand its access.
 
+To add a node to an existing v3 network in a development build, follow [single-use enrollment](enrollment.md). Use a dedicated, CA-verified mTLS leaf certificate and key that are separate from the VPN keys. Leave the certificate out of `clients`. The offline owner verifies the applicant’s fingerprint and signs a new generation and enrollment grant. On the invited node use `join-status --snapshot` followed by `review` and `approve` for the initial configuration. The manual procedure below remains available for initial setup.
+
 **Test in an isolated environment without sensitive data.** The procedure that binds the key exchange to WireGuard is experimental and has had no external audit. See the [verification record](verification.md) for test results and limitations.
 
 The examples use Linux nodes with fixed endpoints. See [relay setup](relay.md) for relaying and NAT traversal, the [management console](console.md) for editing rules locally, and [desktop connections](desktop.md) for Windows and macOS.
+
+Development builds also support [direct key exchange behind IPv4 NAT](direct.md) for one approved pair. That mode needs a signed `direct-only` policy and a temporary observer. Its key exchange uses UDP. The fixed-endpoint TCP instructions below apply to the default mode.
 
 ## 1. Check the configuration on one machine
 

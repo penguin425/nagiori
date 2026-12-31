@@ -154,6 +154,12 @@ jobs:
           actual=$("$binary" --version)
           [[ "${actual%$'\r'}" == "nagiori $VERSION" ]]
           python scripts/package_release.py --target "$TARGET" --version "$VERSION" --binary "$binary" --output dist
+      - name: Check native demo and routing preflight without creating a tunnel
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          binary="target/$TARGET/release/nagiori"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          python -I tests/platform_preflight.py "$binary"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: package-${{ matrix.target }}
@@ -162,8 +168,13 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  control:
+    needs: version
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/notifications.yml
+
   publish:
-    needs: [version, audit, test, build]
+    needs: [version, audit, test, build, control]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -204,10 +215,30 @@ jobs:
           cd release
           sha256sum -- "${files[@]}" > "$base-SHA256SUMS.txt"
       - name: Attest the release archives and checksum file
+        id: provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
           subject-path: release/*
           create-storage-record: false
+      - name: Verify signed provenance for each subject and retain the bundle
+        shell: bash
+        working-directory: release
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ -s "$BUNDLE" && -f "$BUNDLE" && ! -L "$BUNDLE" ]]
+          base="nagiori-$VERSION"
+          bundle="$base-attestation.jsonl"
+          cp -- "$BUNDLE" "$bundle"
+          for suffix in linux-x86_64.tar.gz windows-x86_64.zip macos-arm64.tar.gz macos-x86_64.tar.gz SHA256SUMS.txt; do
+            gh attestation verify "$base-$suffix" --bundle "$bundle" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/ci.yml" --source-ref "refs/tags/$TAG" \
+              --source-digest "$COMMIT" --predicate-type https://slsa.dev/provenance/v1 \
+              --deny-self-hosted-runners
+          done
+          sha256sum --strict --check "$base-SHA256SUMS.txt"
       - name: Recheck the release tag and publish the attested files
         working-directory: release
         shell: bash

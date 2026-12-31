@@ -1,6 +1,20 @@
-# nagiori 検証記録　0.4.0
+# nagiori 検証記録
 
 [English](verification.md) · **日本語**
+
+## v0.5.0-rc.1 のローカル検証
+
+Linux x86-64 のリリース候補版で、Rust 試験195件、個別実行のループバック試験11件、Worker 試験81件、Python 試験61件、[`make dev-test`](development.ja.md) に合格した。公開前のローカル試験であり、[T11〜T20](nagiori-design.ja.md#acceptance-tests) の一部を検証した。
+
+| 分野 | 確認したこと |
+|---|---|
+| 端末登録と管理 | 5種類の管理画面で別々の認証情報を使用した。Chromium で承認待ちの申請に所有者が署名し、配布者が登録を有効化した。管理者と申請端末の両方で承認を確認した。 |
+| 同期と通知 | ループバック上の mTLS で証明書なしの接続と別環境の証明書を拒否した。Miniflare で署名済み設定の取得と条件付き取得の HTTP 304 を確認した。Durable Object が送る通知は `sync` のみで、許可済みの TCP 443 番の接続要求が受信端末に1回だけ届いた。API 用認証情報の無効化後、次の取得を拒否し、監査記録と WebSocket の切断コード 1008 を確認した。 |
+| [復旧](recovery.ja.md)と[端末環境の検査](platform-check.ja.md) | Wrangler のローカル D1 で通常復旧と期限切れの期限証明の更新を確認した。Linux の事前検査と Windows・macOS の模擬試験に合格した。 |
+
+開発環境は VPN トンネルを作成しない。実際の Cloudflare 上の mTLS、外部 MFA、D1 Time Travel、実回線の NAT 越え、デスクトップ実機の終了処理はこの試験の対象外。公開処理の試験では GitHub の判定を模擬した。実際の配布物と公開タグの照合には[配布物の検証手順](release-verification.ja.md)を使う。
+
+## 過去の v0.4.0 の試験結果
 
 2026年12月16日（日本時間）、Debian 13 x86-64、Linux 6.18.64、Rust 1.100.1、OpenSSL 3.5.7 で確認。コマンドは [README](../README.ja.md) に掲載。以下は単一ホスト上の試験結果で、インターネット経由の性能や安全性の保証を含まない。
 

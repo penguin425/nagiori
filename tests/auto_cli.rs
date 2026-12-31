@@ -545,3 +545,407 @@ fn relay_bounds_are_checked_before_signing_and_no_legacy_fallback() {
     accept(&dir, "admin", "snapshot2.json", true);
     assert_eq!(status(&dir, "admin")["relay"], "192.0.2.1:52200");
 }
+
+#[test]
+fn signed_path_changes_require_approval_even_with_identical_acls() {
+    const RELAY: &str = "192.0.2.1:52200";
+    let base = tempfile::tempdir().unwrap();
+    run(
+        base.path(),
+        &["demo", "--pq", "auto", "--dir", "lab", "--relay", RELAY],
+        true,
+    );
+    let dir = &base.path().join("lab");
+    let legacy = read(dir, "snapshot.json");
+    let payload: Value =
+        serde_json::from_str(legacy["manifest"]["payload"].as_str().unwrap()).unwrap();
+    assert!(payload.get("path_policy").is_none() && payload.get("payload_version").is_none());
+    let check = [
+        "nat-check",
+        "--state",
+        "laptop",
+        "--peer",
+        "server",
+        "--port",
+        "443",
+        "--observer",
+        "192.0.2.17:53001",
+        "--observer-key",
+        "unchecked",
+        "--lab",
+    ];
+    assert!(run(dir, &check, false).contains("explicit signed policy"));
+    for policy in ["adaptive", "relay-allowed", "relay-only"] {
+        sign(dir, 2, &["--path-policy", policy], false);
+    }
+    sign(
+        dir,
+        2,
+        &["--path-policy", "direct-only", "--relay", RELAY],
+        false,
+    );
+    sign(
+        dir,
+        2,
+        &["--path-policy", "relay-only", "--relay", RELAY],
+        true,
+    );
+    renew(dir, 2, true);
+    for node in NODES {
+        accept(dir, node, "snapshot2.json", true);
+        let active = status(dir, node);
+        assert_eq!(active["path_policy"], "relay-only");
+        assert_eq!(active["payload_version"], 4);
+    }
+    assert!(run(dir, &check, false).contains("explicit signed policy"));
+    sign(
+        dir,
+        3,
+        &["--path-policy", "adaptive", "--relay", RELAY],
+        true,
+    );
+    renew(dir, 3, true);
+    let mut changed = read(dir, "snapshot3.json");
+    let payload = changed["manifest"]["payload"].as_str().unwrap();
+    assert!(payload.contains("adaptive"));
+    changed["manifest"]["payload"] = json!(payload.replace("adaptive", "relay-only"));
+    write(dir, "tampered.json", &changed);
+    accept(dir, "laptop", "tampered.json", false);
+    assert_eq!(status(dir, "laptop")["generation"], 2);
+    let inspect = |node, file| output(dir, &["review", "--state", node, "--snapshot", file]);
+    let review = inspect("laptop", "snapshot3.json");
+    assert_eq!(review["changes"], json!([]));
+    assert_eq!(review["path_approval_required"], true);
+    assert_eq!(review["previous_path"]["policy"], "relay-only");
+    assert_eq!(review["path_policy"], "adaptive");
+    for _ in 0..2 {
+        accept(dir, "laptop", "snapshot3.json", false);
+        assert_eq!(status(dir, "laptop")["local_policy_accepted"], false);
+    }
+    assert!(run(dir, &check, false).contains("pending local network approval"));
+    accept(dir, "laptop", "snapshot2.json", false);
+    let approve = |file, ok| {
+        run(
+            dir,
+            &[
+                "approve",
+                "--state",
+                "laptop",
+                "--snapshot",
+                file,
+                "--digest",
+                review["digest"].as_str().unwrap(),
+            ],
+            ok,
+        );
+    };
+    approve("snapshot3.json", true);
+    assert_eq!(status(dir, "laptop")["local_policy_accepted"], true);
+
+    // Removing the v4 fields cannot bypass a direct-traffic ban.
+    sign(dir, 4, &["--relay", RELAY], true);
+    renew(dir, 4, true);
+    accept(dir, "server", "snapshot4.json", false);
+    assert_eq!(
+        inspect("server", "snapshot4.json")["path_approval_required"],
+        true
+    );
+    accept(dir, "laptop", "snapshot4.json", true);
+    sign(dir, 5, &["--relay", "192.0.2.9:52200"], true);
+    renew(dir, 5, true);
+    approve("snapshot5.json", false);
+    accept(dir, "laptop", "snapshot5.json", false);
+    assert_eq!(
+        inspect("laptop", "snapshot5.json")["path_approval_required"],
+        true
+    );
+
+    sign(dir, 6, &["--path-policy", "direct-only"], true);
+    renew(dir, 6, true);
+    accept(dir, "admin", "snapshot6.json", false);
+    accept(dir, "laptop", "snapshot6.json", true);
+    assert!(run(
+        dir,
+        &[
+            "up",
+            "--state",
+            "laptop",
+            "--snapshot",
+            "snapshot6.json",
+            "--dry-run",
+            "--ticket",
+            "laptop.ticket",
+            "--relay-only"
+        ],
+        false
+    )
+    .contains("require a signed relay"));
+}
+
+#[test]
+fn peer_relay_rejects_ambiguous_grants_and_local_hosting_without_authorization() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path();
+    let demo = [
+        "demo",
+        "--dir",
+        "lab",
+        "--pq",
+        "auto",
+        "--relay",
+        "192.0.2.1:52200",
+    ];
+    let host = [
+        "--peer-relay",
+        "admin",
+        "--peer-relay-bytes-per-second",
+        "8192",
+    ];
+    for options in [
+        &host[..],
+        &[&["--path-policy", "relay-only"][..], &host].concat(),
+        &["--path-policy", "adaptive", "--peer-relay", "admin"],
+        &[
+            "--path-policy",
+            "adaptive",
+            "--peer-relay-bytes-per-second",
+            "8192",
+        ],
+        &[
+            "--path-policy",
+            "adaptive",
+            "--peer-relay",
+            "absent",
+            "--peer-relay-bytes-per-second",
+            "8192",
+        ],
+        &[
+            "--path-policy",
+            "adaptive",
+            "--peer-relay",
+            "admin",
+            "--peer-relay-bytes-per-second",
+            "0",
+        ],
+    ] {
+        run(dir, &[&demo[..], options].concat(), false);
+        assert!(!dir.join("lab").exists());
+    }
+    run(
+        dir,
+        &[&demo[..], &["--path-policy", "adaptive"], &host].concat(),
+        true,
+    );
+    let dir = &dir.join("lab");
+    let state = status(dir, "admin");
+    assert_eq!(state["payload_version"], 5);
+    assert_eq!(
+        state["peer_relay"],
+        json!({"node":"admin","bytes_per_second":8192})
+    );
+    let up = [
+        "up",
+        "--state",
+        "laptop",
+        "--snapshot",
+        "snapshot.json",
+        "--dry-run",
+        "--ticket",
+        "laptop.ticket",
+        "--host-peer-relay",
+        "8192",
+    ];
+    assert!(run(dir, &up, false).contains("signed peer relay"));
+    for restriction in ["--relay-only", "--no-peer-relay"] {
+        let err = run(dir, &[&up[..], &[restriction]].concat(), false);
+        assert!(err.contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn peer_relay_approval_binds_identity_and_aggregate_limit_across_restarts() {
+    const RELAY: &str = "192.0.2.1:52200";
+    let base = tempfile::tempdir().unwrap();
+    run(
+        base.path(),
+        &[
+            "demo",
+            "--dir",
+            "lab",
+            "--pq",
+            "auto",
+            "--relay",
+            RELAY,
+            "--path-policy",
+            "relay-allowed",
+        ],
+        true,
+    );
+    let dir = &base.path().join("lab");
+    let publish = |generation, host, limit| {
+        sign(
+            dir,
+            generation,
+            &[
+                "--relay",
+                RELAY,
+                "--path-policy",
+                "relay-allowed",
+                "--peer-relay",
+                host,
+                "--peer-relay-bytes-per-second",
+                limit,
+            ],
+            true,
+        );
+        renew(dir, generation, true);
+    };
+    let inspect = |name| output(dir, &["review", "--state", "laptop", "--snapshot", name]);
+    let approve = |snapshot, digest, ok| {
+        run(
+            dir,
+            &[
+                "approve",
+                "--state",
+                "laptop",
+                "--snapshot",
+                snapshot,
+                "--digest",
+                digest,
+            ],
+            ok,
+        );
+    };
+    publish(2, "admin", "16384");
+    let grant = inspect("snapshot2.json");
+    assert_eq!(
+        grant["peer_relay"],
+        json!({"node":"admin","bytes_per_second":16384})
+    );
+    assert_eq!(grant["path_approval_required"], true);
+    assert_eq!(grant["changes"], json!([]));
+    let mut changed = read(dir, "snapshot2.json");
+    let payload = changed["manifest"]["payload"].as_str().unwrap();
+    assert!(payload.contains("\"bytes_per_second\":16384"));
+    changed["manifest"]["payload"] =
+        json!(payload.replace("\"bytes_per_second\":16384", "\"bytes_per_second\":8192"));
+    write(dir, "tampered.json", &changed);
+    accept(dir, "laptop", "tampered.json", false);
+    assert_eq!(status(dir, "laptop")["generation"], 1);
+    for _ in 0..2 {
+        accept(dir, "laptop", "snapshot2.json", false);
+        assert_eq!(status(dir, "laptop")["local_policy_accepted"], false);
+        assert_eq!(inspect("snapshot2.json")["digest"], grant["digest"]);
+    }
+    accept(dir, "laptop", "snapshot.json", false);
+    let digest = grant["digest"].as_str().unwrap();
+    approve("snapshot2.json", digest, true);
+    assert_eq!(status(dir, "laptop")["local_policy_accepted"], true);
+
+    // A narrower cap is safe. Raising it again needs fresh consent.
+    publish(3, "admin", "8192");
+    accept(dir, "laptop", "snapshot3.json", true);
+    publish(4, "admin", "16384");
+    approve("snapshot4.json", digest, false);
+    accept(dir, "laptop", "snapshot4.json", false);
+    let larger = inspect("snapshot4.json");
+    assert_eq!(
+        larger["previous_path"]["peer_relay"]["bytes_per_second"],
+        8192
+    );
+    assert_eq!(larger["path_approval_required"], true);
+    publish(5, "server", "8192");
+    accept(dir, "laptop", "snapshot5.json", false);
+    assert_eq!(inspect("snapshot5.json")["path_approval_required"], true);
+
+    // Replacing the authentication key without changing the host ID or
+    // the WireGuard public key also changes the authorized relay identity.
+    let before_rotation = read(dir, "network.json");
+    let mut net = before_rotation.clone();
+    let replacement = demo();
+    let other = read(&replacement.path().join("lab"), "network.json");
+    net["nodes"][0]["auth_key"] = other["nodes"][0]["auth_key"].clone();
+    write(dir, "network.json", &net);
+    publish(6, "admin", "8192");
+    accept(dir, "laptop", "snapshot6.json", false);
+    let rotated = inspect("snapshot6.json");
+    assert_eq!(rotated["path_approval_required"], true);
+    assert_eq!(
+        rotated["previous_path"]["peer_relay_fingerprint"],
+        grant["identities"][0]["fingerprint"]
+    );
+    assert_ne!(
+        rotated["previous_path"]["peer_relay_fingerprint"],
+        rotated["identities"][0]["fingerprint"]
+    );
+    write(dir, "network.json", &before_rotation);
+    sign(
+        dir,
+        7,
+        &["--relay", RELAY, "--path-policy", "relay-allowed"],
+        true,
+    );
+    renew(dir, 7, true);
+    accept(dir, "laptop", "snapshot7.json", true);
+    assert!(status(dir, "laptop")["peer_relay"].is_null());
+    publish(8, "admin", "8192");
+    accept(dir, "laptop", "snapshot8.json", false);
+}
+
+#[test]
+fn direct_nat_requires_complete_arguments_signed_opt_in_and_flow_access() {
+    let base = demo();
+    let dir = base.path().join("lab");
+    let mut up = vec![
+        "up",
+        "--state",
+        "laptop",
+        "--snapshot",
+        "snapshot.json",
+        "--dry-run",
+    ];
+    let direct = [
+        "--nat-peer",
+        "server",
+        "--nat-port",
+        "443",
+        "--observer",
+        "198.51.100.9:52200",
+        "--observer-key",
+        "bad-pin",
+        "--lab",
+    ];
+    for extra in [&direct[..6], &direct[2..], &["--nat-accept"][..]] {
+        let mut args = up.clone();
+        args.extend(extra);
+        assert!(run(&dir, &args, false).contains("required arguments"));
+    }
+    up.extend(direct);
+    assert!(run(&dir, &up, false).contains("requires signed direct-only policy"));
+    let mut relay = up.clone();
+    relay.extend(["--ticket", "laptop.ticket"]);
+    assert!(run(&dir, &relay, false).contains("cannot be used with"));
+
+    run(
+        base.path(),
+        &[
+            "demo",
+            "--pq",
+            "auto",
+            "--dir",
+            "nat",
+            "--underlay",
+            "192.0.2.0",
+            "--path-policy",
+            "direct-only",
+        ],
+        true,
+    );
+    let dir = base.path().join("nat");
+    let mut denied = up.clone();
+    let port = denied.iter().position(|arg| *arg == "443").unwrap();
+    denied[port] = "22";
+    assert!(run(&dir, &denied, false).contains("NAT check denied by ACL"));
+    up.push("--nat-accept");
+    assert!(run(&dir, &up, false).contains("NAT check denied by ACL"));
+}

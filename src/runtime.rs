@@ -187,8 +187,20 @@ pub fn up(
     dry: bool,
     ticket: Option<&Path>,
     relay_only: bool,
+    path_stats: bool,
+    compare_paths: bool,
+    discover_mtu: bool,
+    adaptive_fec: bool,
+    host_peer_relay: Option<u32>,
+    no_peer_relay: bool,
     sync_config: Option<&Path>,
+    direct_args: crate::traversal::DirectArgs,
 ) -> Result<()> {
+    ensure!(
+        !discover_mtu || cfg!(target_os = "linux"),
+        "--discover-mtu requires Linux IPv4 do-not-fragment support"
+    );
+    let nat = direct_args.check(state, listen)?;
     let mut store = Store::open(state)?;
     ensure!(store.data.role == Role::Node, "expected node state");
     // Refresh before activation. Never contact the network for a dry run.
@@ -213,20 +225,42 @@ pub fn up(
     };
     let (a, net) = store.validate(serde_json::from_slice(&raw)?)?;
     let relay = signed_relay(&store, &a.snapshot.manifest.payload)?;
+    let peer_options = crate::relay::path::PeerOptions {
+        host_limit: host_peer_relay,
+        disabled: no_peer_relay,
+    };
+    let verify_host = |store: &Store, config: &str| -> Result<()> {
+        if host_peer_relay.is_some() {
+            ensure!(
+                store.data.auto() && !relay_only && !no_peer_relay,
+                "hosting requires an approved peer relay and direct paths"
+            );
+            let config = crate::auto::Config::parse(config)?;
+            let local = store.local(&net)?;
+            ensure!(
+                config.peer_relay.as_ref().is_some_and(|r| r.node == local),
+                "--host-peer-relay requires this node to be the signed peer relay"
+            );
+        }
+        Ok(())
+    };
     // A real activation records signed removals even when there is no
     // authorized local endpoint to listen on. A dry-run never commits.
     let verify_listen = |local: &str| -> Result<()> {
         let endpoint = net.node(local)?.endpoint.context("no fixed endpoint")?;
         ensure!(
-            listen.is_none_or(
-                |v| v.port() == endpoint.port() && (v.ip().is_unspecified() || v == endpoint)
-            ),
+            listen.is_none_or(|v| v.port() == endpoint.port()
+                && (nat.is_some() || v.ip().is_unspecified() || v == endpoint)),
             "v3 listen must use the configured fixed endpoint"
         );
         Ok(())
     };
     if dry {
         store.check_guard(&a, &net)?;
+        if let Some(opts) = &nat {
+            crate::traversal::preflight(&store, opts, &a, &net)?;
+        }
+        verify_host(&store, &a.snapshot.manifest.payload)?;
         if store.data.auto() {
             verify_listen(store.local(&net)?)?;
             store.auth_seed(&net)?;
@@ -256,6 +290,17 @@ pub fn up(
     check_privileges()?;
     let expires = a.mark.expires;
     store.admit(a, &net, None)?;
+    verify_host(
+        &store,
+        &store
+            .data
+            .accepted
+            .as_ref()
+            .context("missing checkpoint")?
+            .snapshot
+            .manifest
+            .payload,
+    )?;
     let local = store.local(&net)?;
     if store.data.auto() {
         verify_listen(local)?;
@@ -270,9 +315,27 @@ pub fn up(
         !net.cidr.contains(addr.ip()),
         "cannot bind UDP transport to overlay address"
     );
-    let socket = UdpSocket::bind(addr).context("bind UDP listener")?;
+    let (socket, direct) = if let Some(opts) = nat {
+        crate::auto::check_available()?;
+        let (socket, candidate) = crate::traversal::connect(&store, opts)?;
+        // Preflight the actual observed underlay endpoint before emitting
+        // any TLS flights or installing keys. Never authorize it as a peer.
+        #[cfg(target_os = "linux")]
+        nagiori_net::verify_active(
+            iface,
+            link.own,
+            &link.peers,
+            &[*candidate.remote.ip()],
+            link.mtu,
+            0,
+        )?;
+        let direct = crate::auto::Direct::new(&store, &net, candidate)?;
+        (socket, Some(direct))
+    } else {
+        (UdpSocket::bind(addr).context("bind UDP listener")?, None)
+    };
     socket.set_nonblocking(true)?;
-    let listener = if store.data.auto() && relay.is_none() {
+    let listener = if direct.is_none() && store.data.auto() && relay.is_none() {
         let endpoint = net.node(local)?.endpoint.context("no fixed endpoint")?;
         let listener = TcpListener::bind(endpoint).context("bind v3 TCP key exchange")?;
         listener.set_nonblocking(true)?;
@@ -280,15 +343,37 @@ pub fn up(
     } else {
         None
     };
-    let auto = store
-        .data
-        .auto()
-        .then(|| Rotator::new(&store, &net, access))
+    let auto = (direct.is_none() && store.data.auto())
+        .then(|| {
+            Rotator::new(
+                &store,
+                &net,
+                access,
+                compare_paths,
+                discover_mtu,
+                adaptive_fec,
+                peer_options,
+            )
+        })
         .transpose()?;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let device = crate::desktop::Device::open(&net, local, iface, relay)?;
+    let device = crate::desktop::Device::open(
+        &net,
+        local,
+        iface,
+        relay,
+        direct.as_ref().map(|d| d.remote_ip()),
+    )?;
     let mut active = Active {
+        compare_paths,
+        discover_mtu,
+        adaptive_fec,
+        peer_options,
+        reporter: (path_stats || compare_paths || discover_mtu || adaptive_fec)
+            .then(crate::relay::path::Reporter::new)
+            .transpose()?,
         feed,
+        direct,
         auto,
         listener,
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -323,8 +408,14 @@ fn check_privileges() -> Result<()> {
 }
 
 struct Active {
+    compare_paths: bool,
+    discover_mtu: bool,
+    adaptive_fec: bool,
+    peer_options: crate::relay::path::PeerOptions,
+    reporter: Option<crate::relay::path::Reporter>,
     feed: Option<Feed>,
     auto: Option<Rotator>,
+    direct: Option<crate::auto::Direct>,
     listener: Option<TcpListener>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     device: crate::desktop::Device,
@@ -392,6 +483,10 @@ impl Active {
         store.admit(accepted, &net, None)?;
         let local = store.local(&net)?;
         if changed {
+            ensure!(
+                self.direct.is_none(),
+                "generation changed, repeat NAT consent and discovery on both nodes"
+            );
             let link = Link::from(&net, local, relay)?;
             ensure!(
                 link == self.link,
@@ -400,7 +495,15 @@ impl Active {
             #[cfg(target_os = "linux")]
             link.check(_iface)?;
             if let Some(rotator) = &mut self.auto {
-                *rotator = Rotator::new(store, &net, rotator.access.clone())?;
+                *rotator = Rotator::new(
+                    store,
+                    &net,
+                    rotator.access.clone(),
+                    self.compare_paths,
+                    self.discover_mtu,
+                    self.adaptive_fec,
+                    self.peer_options,
+                )?;
             }
             self.engine = store.engine(net)?;
         }
@@ -417,6 +520,10 @@ impl Active {
             self.deadline.check()?;
             match event {
                 Output::Network(addr, bytes) => {
+                    if let Some(direct) = &mut self.direct {
+                        direct.send_data(socket, addr, &bytes);
+                        continue;
+                    }
                     if let Some(paths) = self.auto.as_mut().and_then(|r| r.paths.as_mut()) {
                         paths.send(socket, addr, &bytes)?;
                         continue;
@@ -444,12 +551,46 @@ impl Active {
     fn receive_udp(&mut self, socket: &UdpSocket, buf: &mut [u8]) -> Result<bool> {
         match socket.recv_from(buf) {
             Ok((n, SocketAddr::V4(peer))) => {
+                // A hosting node may forward inside inbound(), without
+                // producing an engine event that would pass through flush.
+                self.deadline.check()?;
                 let now = boot();
-                let out = if let Some(paths) = self.auto.as_mut().and_then(|r| r.paths.as_mut()) {
-                    let Some((from, data)) = paths.inbound(socket, peer, &buf[..n], now)? else {
+                let out = if let Some(direct) = &mut self.direct {
+                    let Some(logical) = direct.receive(peer, &buf[..n], now)? else {
                         return Ok(true);
                     };
-                    self.engine.inbound(from, &data, now)
+                    self.engine.inbound(logical, &buf[..n], now)
+                } else if let Some(paths) = self.auto.as_mut().and_then(|r| r.paths.as_mut()) {
+                    use crate::relay::path::Inbound;
+                    let mut outputs = Vec::new();
+                    let recovery = match paths.inbound(socket, peer, &buf[..n], now)? {
+                        None => return Ok(true),
+                        Some(Inbound::Data(from, data)) => {
+                            outputs = self.engine.inbound(from, &data, now);
+                            if self.reporter.is_some()
+                                && outputs.iter().any(|o| matches!(o, Output::Tunnel(_)))
+                            {
+                                paths
+                                    .verified_rx(from, peer, &buf[..n], now)
+                                    .map(|wg| (from, wg))
+                            } else {
+                                None
+                            }
+                        }
+                        Some(Inbound::Recovery(from, data)) => Some((from, data)),
+                    };
+                    // An erasure yields untrusted ciphertext. Use the same peer,
+                    // replay window, flow table and ACL as for a normal datagram.
+                    // Never feed recovered packets back into the decoder.
+                    if let Some((from, wg)) = recovery {
+                        let checked = self.engine.inbound(from, &wg, now);
+                        paths.recovery_result(
+                            from,
+                            checked.iter().any(|o| matches!(o, Output::Tunnel(_))),
+                        );
+                        outputs.extend(checked);
+                    }
+                    outputs
                 } else {
                     self.engine.inbound(peer, &buf[..n], now)
                 };
@@ -507,7 +648,7 @@ impl Active {
         #[cfg(target_os = "linux")]
         let interval = Timespec {
             tv_sec: 0,
-            tv_nsec: if self.auto.is_some() {
+            tv_nsec: if self.auto.is_some() || self.direct.is_some() {
                 50_000_000
             } else {
                 250_000_000
@@ -523,10 +664,19 @@ impl Active {
                 let out = self.engine.tick(t);
                 self.flush(socket, out)?;
             }
+            if let Some(direct) = &mut self.direct {
+                direct.poll(socket, &mut self.engine)?;
+            }
             if let Some(rotator) = &mut self.auto {
                 rotator.poll(self.listener.as_ref(), &mut self.engine)?;
                 if let Some(paths) = &mut rotator.paths {
-                    paths.tick(socket, boot())?;
+                    let now = boot();
+                    paths.tick(socket, now)?;
+                    if let (Some(reporter), Some(active)) =
+                        (&mut self.reporter, &store.data.accepted)
+                    {
+                        reporter.sample(paths, active.mark.generation, now);
+                    }
                 }
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -549,7 +699,15 @@ impl Active {
                     PollFd::new(&tun, PollFlags::IN),
                     PollFd::new(socket, PollFlags::IN),
                 ];
-                match poll(&mut fds, Some(&interval)) {
+                let timeout = if self.direct.as_ref().is_some_and(|d| d.busy()) {
+                    Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 5_000_000,
+                    }
+                } else {
+                    interval
+                };
+                match poll(&mut fds, Some(&timeout)) {
                     Err(Errno::INTR) => continue,
                     Err(err) => return Err(err.into()),
                     Ok(0) => continue,

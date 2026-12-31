@@ -1,5 +1,6 @@
-//! Loopback-only snapshot viewer and ACL draft editor. The server never
-//! writes a checkpoint, opens a signing key, or accepts a path from HTTP.
+//! Each session uses one role and network selected at startup.
+//! HTTP requests cannot choose the role, origin or a filesystem path.
+mod admin;
 use crate::store::{self, Accepted, Role, Store};
 use anyhow::{Context, Result};
 use nagiori_policy::{access_changes, Network, Policy};
@@ -24,9 +25,52 @@ const WORKERS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const JSON: &str = "application/json; charset=utf-8";
 
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("mode").required(true).args(["snapshot","owner_origin","publisher_config","operator_config"])))]
+pub(crate) struct Options {
+    #[arg(
+        long,
+        required_unless_present = "operator_config",
+        conflicts_with = "operator_config"
+    )]
+    state: Option<PathBuf>,
+    /// Read-only node viewer and ACL draft editor.
+    #[arg(long)]
+    snapshot: Option<PathBuf>,
+    /// Offline v3 owner. Pin the HTTPS origin for issuing and reviewing invitations.
+    #[arg(long, requires = "outbox")]
+    owner_origin: Option<String>,
+    /// Private output directory for invitations and signed files.
+    #[arg(long, requires = "owner_origin")]
+    outbox: Option<PathBuf>,
+    /// v3 renewal state and trusted publisher mTLS config.
+    #[arg(long)]
+    publisher_config: Option<PathBuf>,
+    /// Team mTLS configuration. No owner, renewal or node state is opened.
+    #[arg(long, requires_all=["organization","network","owner_keys"])]
+    operator_config: Option<PathBuf>,
+    /// Expected organization for team and multi-network publisher sessions.
+    #[arg(long, conflicts_with_all=["owner_origin","snapshot"])]
+    organization: Option<String>,
+    /// Expected signed network ID for team sessions.
+    #[arg(long, requires = "operator_config")]
+    network: Option<String>,
+    /// Verified owner-public.json for the team's network.
+    #[arg(long, requires = "operator_config")]
+    owner_keys: Option<PathBuf>,
+    /// Bind only to 127.0.0.1. Zero selects a free port.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+}
+
+enum Mode {
+    Viewer { state: PathBuf, snapshot: PathBuf },
+    Team(Box<admin::Team>),
+    Manage(Box<admin::Session>),
+}
+
 struct Console {
-    state: PathBuf,
-    snapshot: PathBuf,
+    mode: Mode,
     host: String,
     authorization: Zeroizing<String>,
 }
@@ -66,12 +110,7 @@ impl View {
         };
         let mut nodes = Vec::with_capacity(self.net.nodes.len());
         for n in &self.net.nodes {
-            // Same identity fingerprint as the offline CLI review.
-            let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
-                &n.public_key,
-                &n.auth_key,
-                &n.kem_key,
-            ))?));
+            let fingerprint = crate::auto::identity_fingerprint(n);
             nodes.push(json!({
                 "id":n.id, "ip":n.ip, "groups":n.groups,
                 "endpoint":n.endpoint, "fingerprint":fingerprint
@@ -83,8 +122,11 @@ impl View {
             "generation":mark.generation,
             "rekey_seconds":config.as_ref().map(|cfg| cfg.rekey_seconds),
             "relay":config.as_ref().and_then(|cfg| cfg.relay),
-            "local_policy_accepted":data.auto()
-                .then_some(data.guard.as_ref() == Some(&self.net)),
+            "path_policy":config.as_ref().and_then(|cfg| cfg.path_policy),
+            "peer_relay":config.as_ref().and_then(|cfg| cfg.peer_relay.as_ref()),
+            "payload_version":config.as_ref().and_then(|cfg| cfg.payload_version),
+            "local_policy_accepted":config.as_ref()
+                .map(|cfg| data.guard.as_ref() == Some(&self.net) && data.path_approved(cfg)),
             "network":{"cidr":self.net.cidr,"mtu":self.net.mtu,
                        "nodes":nodes,"policy":self.net.policy},
         }))
@@ -111,6 +153,7 @@ enum Error {
     Stale,
     Invalid,
     Unavailable,
+    Management(&'static str, &'static str),
 }
 
 type Http<T> = std::result::Result<T, Error>;
@@ -119,6 +162,7 @@ impl Error {
     fn response(&self) -> Response {
         use Error::*;
         let (status, message) = match self {
+            Management(code, msg) => (*code, *msg),
             Bad => ("400 Bad Request", "Invalid request format."),
             Unauthorized => ("401 Unauthorized", "Authentication required."),
             Forbidden => ("403 Forbidden", "This action is not allowed."),
@@ -128,7 +172,7 @@ impl Error {
             Type => ("415 Unsupported Media Type", "Expected a JSON request."),
             Stale => (
                 "409 Conflict",
-                "The signed configuration or reviewed draft has changed. Reload and review the changes again.",
+                "Configuration or draft changed. Refresh and review again.",
             ),
             Invalid => (
                 "422 Unprocessable Content",
@@ -297,13 +341,37 @@ impl Console {
             return Err(Error::Bad);
         }
         let len: usize = len.parse().map_err(|_| Error::Bad)?;
-        if len > BODY_LIMIT {
+        let management = !matches!(self.mode, Mode::Viewer { .. });
+        if management && api {
+            if !path.starts_with("/api/admin/") && path != "/api/admin" {
+                return Err(Error::Forbidden);
+            }
+            if method == "POST"
+                && header("origin") != Some(format!("http://{}", self.host).as_str())
+            {
+                return Err(Error::Forbidden);
+            }
+        } else if path.starts_with("/api/admin") {
+            return Err(Error::Forbidden);
+        }
+        let limit =
+            if management && matches!(path, "/api/admin/publish-review" | "/api/admin/publish") {
+                3 * BODY_LIMIT
+            } else if management {
+                64 * 1024
+            } else {
+                BODY_LIMIT
+            };
+        if len > limit {
             return Err(Error::Large);
         }
         let body = match method {
             "GET" if len == 0 => Vec::new(),
             "GET" => return Err(Error::Bad),
-            "POST" if matches!(path, "/api/review" | "/api/export") => {
+            "POST"
+                if matches!(path, "/api/review" | "/api/export")
+                    || (management && path.starts_with("/api/admin/")) =>
+            {
                 if !header("content-type")
                     .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
                 {
@@ -318,6 +386,29 @@ impl Console {
             }
             _ => return Err(Error::Method),
         };
+        if management {
+            return match path {
+                "/" => Ok(Response::ok(
+                    "text/html; charset=utf-8",
+                    include_bytes!("../ui/manage.html").to_vec(),
+                )),
+                "/manage.js" => Ok(Response::ok(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../ui/manage.js").to_vec(),
+                )),
+                "/manage.css" => Ok(Response::ok(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../ui/manage.css").to_vec(),
+                )),
+                _ if api => match &self.mode {
+                    Mode::Manage(session) => session.request(method, path, &body),
+                    Mode::Team(session) => session.request(method, path, &body),
+                    Mode::Viewer { .. } => Err(Error::Forbidden),
+                }
+                .map(Response::json),
+                _ => Err(Error::Unknown),
+            };
+        }
         match path {
             "/" => {
                 return Ok(Response::ok(
@@ -342,7 +433,10 @@ impl Console {
             "/api/review" | "/api/export" => return Err(Error::Method),
             _ => return Err(Error::Unknown),
         }
-        let view = View::load(&self.state, &self.snapshot).map_err(|_| Error::Unavailable)?;
+        let Mode::Viewer { state, snapshot } = &self.mode else {
+            return Err(Error::Forbidden);
+        };
+        let view = View::load(state, snapshot).map_err(|_| Error::Unavailable)?;
         if path == "/api/network" {
             Ok(Response::json(
                 view.summary().map_err(|_| Error::Unavailable)?,
@@ -386,8 +480,43 @@ impl Write for Timed {
     }
 }
 
-pub fn run(state: &Path, snapshot: &Path, port: u16) -> Result<()> {
-    View::load(state, snapshot).context("verify console snapshot")?;
+pub(crate) fn run(options: Options) -> Result<()> {
+    let Options {
+        state,
+        snapshot,
+        owner_origin,
+        outbox,
+        publisher_config,
+        operator_config,
+        organization,
+        network,
+        owner_keys,
+        port,
+    } = options;
+    let mode =
+        if let Some(config) = operator_config {
+            Mode::Team(Box::new(admin::Team::open(
+                &config,
+                organization.context("missing organization")?,
+                network.context("missing network")?,
+                &owner_keys.context("missing owner keys")?,
+            )?))
+        } else {
+            let state = state.context("missing console state")?;
+            match (snapshot, owner_origin, outbox, publisher_config) {
+                (Some(snapshot), None, None, None) => {
+                    View::load(&state, &snapshot).context("verify console snapshot")?;
+                    Mode::Viewer { state, snapshot }
+                }
+                (None, Some(origin), Some(dir), None) => {
+                    Mode::Manage(Box::new(admin::Session::owner(&state, origin, dir)?))
+                }
+                (None, None, None, Some(config)) => Mode::Manage(Box::new(
+                    admin::Session::publisher(&state, &config, organization)?,
+                )),
+                _ => anyhow::bail!("choose one console role"),
+            }
+        };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let host = listener.local_addr()?.to_string();
     let mut token = Zeroizing::new([0; 32]);
@@ -396,8 +525,7 @@ pub fn run(state: &Path, snapshot: &Path, port: u16) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("OS entropy unavailable"))?;
     let token = Zeroizing::new(hex::encode(*token));
     let console = Arc::new(Console {
-        state: state.to_owned(),
-        snapshot: snapshot.to_owned(),
+        mode,
         host: host.clone(),
         authorization: Zeroizing::new(format!("Bearer {}", token.as_str())),
     });
@@ -427,6 +555,8 @@ pub fn run(state: &Path, snapshot: &Path, port: u16) -> Result<()> {
             let response = server
                 .request(BufReader::new(&mut io))
                 .unwrap_or_else(|e| e.response());
+            // A bounded mTLS operation may take longer than the HTTP input deadline.
+            io.1 = Instant::now() + TIMEOUT;
             let _ = response.write(io);
         });
     }
@@ -438,8 +568,10 @@ mod tests {
 
     fn request(raw: &str) -> Http<Response> {
         Console {
-            state: PathBuf::new(),
-            snapshot: PathBuf::new(),
+            mode: Mode::Viewer {
+                state: PathBuf::new(),
+                snapshot: PathBuf::new(),
+            },
             host: "127.0.0.1:4040".into(),
             authorization: Zeroizing::new("Bearer test-token".into()),
         }

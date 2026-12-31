@@ -4,6 +4,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use ipnet::Ipv4Net;
+use nagiori_packet::mtu;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, fs, net::Ipv4Addr, path::Path, process::Command};
@@ -244,10 +245,11 @@ impl<'a> Request<'a> {
                 limit = limit.min(mtu.try_into()?);
             }
         }
-        let wire_size = u32::from(self.mtu).next_multiple_of(16) + 60 + u32::from(self.envelope);
+        let wire_size = mtu::required_outer(self.mtu, self.envelope);
         ensure!(
             wire_size <= limit,
-            "encapsulated size {wire_size} exceeds known MTU {limit} for {ep} via {dev}"
+            "encapsulated size {wire_size} exceeds known MTU {limit} for {ep} via {dev}, {}",
+            mtu::preflight_hint(limit, self.envelope, self.mtu)
         );
         Ok(())
     }
@@ -441,9 +443,10 @@ mod tests {
         let h = host()?;
         let ep = Ipv4Addr::new(192, 0, 2, 1);
         r.check_endpoint(&h, ep, &json!({"dev":"eth0","mtu":1433}))?;
-        assert!(r
+        let error = r
             .check_endpoint(&h, ep, &json!({"dev":"eth0","mtu":1432}))
-            .is_err());
+            .unwrap_err();
+        assert!(error.to_string().contains("1264 bytes"));
         Ok(())
     }
 

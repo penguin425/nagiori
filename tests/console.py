@@ -41,6 +41,9 @@ def browser_check(url, original, screenshot):
         page.get_by_role("button", name="Close").click()
         nav.get_by_role("button", name="Signatures").click()
         assert "Approved" in page.inner_text("#signature")
+        assert "adaptive" in page.inner_text("#signature")
+        assert "Authorized peer relay" in page.inner_text("#signature")
+        assert "1,048,576 B/s" in page.inner_text("#signature")
         nav.get_by_role("button", name="Access control").click()
         # Follow the SSH example in the console guide, then discard the draft.
         page.get_by_role("button", name="Edit ssh-admin").click()
@@ -101,6 +104,8 @@ def check(url, lab, args):
     api(403, headers={**auth, "Host": "example.invalid"})
     base = api(200)
     assert base["node"] == "admin" and base["relay"] == "192.0.2.1:52200"
+    assert base["path_policy"] == "adaptive" and base["payload_version"] == 5
+    assert base["peer_relay"] == {"node": "admin", "bytes_per_second": 1048576}
     assert base["local_policy_accepted"] and base["profile"] == "auto"
     assert all(len(n["fingerprint"]) == 64 and "public_key" not in n for n in base["network"]["nodes"])
     draft = {"digest": base["digest"], "policy": base["network"]["policy"]}
@@ -131,7 +136,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         lab = Path(tmp) / "lab"
         subprocess.run([args.binary, "demo", "--pq", "auto", "--relay", "192.0.2.1:52200",
-                        "--dir", lab], check=True)
+                        "--path-policy", "adaptive", "--peer-relay", "admin",
+                        "--peer-relay-bytes-per-second", "1048576", "--dir", lab], check=True)
         state = lab / "admin" / "state.json"
         initial = state.read_bytes()
         with subprocess.Popen([args.binary, "console", "--state", lab / "admin",

@@ -11,6 +11,7 @@ mod platform;
 
 use anyhow::{ensure, Result};
 use ipnet::Ipv4Net;
+use nagiori_packet::mtu;
 use nagiori_policy::Network;
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -30,6 +31,7 @@ impl<'a> Spec<'a> {
         local: &str,
         interface: &'a str,
         relay: Option<SocketAddrV4>,
+        observed: Option<Ipv4Addr>,
     ) -> Result<Self> {
         net.validate()?;
         ensure!(
@@ -62,6 +64,10 @@ impl<'a> Spec<'a> {
         } else {
             endpoints.sort_unstable();
             endpoints.dedup();
+        }
+        if let Some(ip) = observed {
+            ensure!(!net.cidr.contains(&ip), "observed endpoint in overlay");
+            endpoints.push(ip);
         }
         let spec = Self {
             interface,
@@ -96,17 +102,17 @@ impl<'a> Spec<'a> {
     }
 
     // Check the local known egress MTU, not the end-to-end path MTU.
-    fn check_mtu(&self, endpoint: Ipv4Addr, mtu: u32) -> Result<()> {
-        // IPv4 + UDP + WireGuard. MSP1 adds a header and an authentication tag.
-        let path_bytes = if self.relay {
-            u32::from(crate::relay::path::ENVELOPE)
+    fn check_mtu(&self, endpoint: Ipv4Addr, limit: u32) -> Result<()> {
+        let envelope = if self.relay {
+            crate::relay::path::ENVELOPE
         } else {
             0
         };
-        let outer = u32::from(self.mtu).next_multiple_of(16) + 60 + path_bytes;
+        let outer = mtu::required_outer(self.mtu, envelope);
         ensure!(
-            outer <= mtu,
-            "encapsulated size {outer} exceeds egress MTU {mtu} for {endpoint}"
+            outer <= limit,
+            "encapsulated size {outer} exceeds egress MTU {limit} for {endpoint}, {}",
+            mtu::preflight_hint(limit, envelope, self.mtu)
         );
         Ok(())
     }
@@ -118,7 +124,7 @@ pub fn plan(
     interface: &str,
     relay: Option<SocketAddrV4>,
 ) -> Result<Value> {
-    let spec = Spec::inspect(net, local, interface, relay)?;
+    let spec = Spec::inspect(net, local, interface, relay, None)?;
     Ok(json!({
         "ifname": platform::planned_name(spec.interface),
         "address": format!("{}/32",spec.own),
@@ -139,8 +145,9 @@ impl Device {
         local: &str,
         interface: &str,
         relay: Option<SocketAddrV4>,
+        observed: Option<Ipv4Addr>,
     ) -> Result<Self> {
-        let spec = Spec::inspect(net, local, interface, relay)?;
+        let spec = Spec::inspect(net, local, interface, relay, observed)?;
         let inner = platform::Tunnel::open(&spec)?;
         Ok(Self {
             inner,

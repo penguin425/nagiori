@@ -1,3 +1,4 @@
+import { audit } from "./roles.js";
 import { check } from "./validation.js";
 
 // Write only verified state. D1 batches are transactional. Recheck enrollment
@@ -5,7 +6,7 @@ import { check } from "./validation.js";
 // or accept another manifest for a generation by replaying a publication.
 export async function publish(db, fingerprint, lease, etag, members, body, owner) {
   const { network, version, generation, manifest_hash, issued, expires } = lease;
-  const [write, current] = await db.batch([
+  const [write, , current] = await db.batch([
     db.prepare(`
       INSERT INTO verified_snapshots AS s
         (authority, network, version, generation, manifest_hash, lease_issued, lease_expires, etag, members, body)
@@ -23,9 +24,25 @@ export async function publish(db, fingerprint, lease, etag, members, body, owner
              AND excluded.lease_issued > s.lease_issued))`
     ).bind(owner.id, network, version, generation, manifest_hash, issued, expires,
       etag, members, body, fingerprint, network, issued, expires),
+    audit(db, fingerprint, "publisher", "snapshot.publish", String(generation)),
     db.prepare(`SELECT (SELECT etag FROM verified_snapshots
       WHERE network=? AND authority=? AND lease_issued<=unixepoch() AND lease_expires>unixepoch()) AS etag
       FROM clients WHERE fingerprint=? AND role='publisher' AND active=1`).bind(network, owner.id, fingerprint),
+    // Retire an automatically enrolled credential in the publication
+    // transaction itself. Re-adding a removed node never revives its cert.
+    db.prepare(`
+      UPDATE clients AS c SET active=0 WHERE c.active=1 AND c.role='node' AND EXISTS (
+        SELECT 1 FROM enrollment_requests j JOIN verified_snapshots s ON j.network=s.network
+        WHERE j.certificate=c.fingerprint AND s.network=? AND s.authority=? AND s.etag=? AND j.status='approved'
+          AND EXISTS (SELECT 1 FROM clients WHERE fingerprint=? AND role='publisher' AND active=1)
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(json_extract(s.body,'$.manifest.payload'),'$.network.nodes') n
+            WHERE j.authority=s.authority AND j.node_id=c.node_id AND json_extract(n.value,'$.id')=j.node_id
+              AND json_extract(n.value,'$.public_key')=json_extract(j.application,'$.public_key')
+              AND json_extract(n.value,'$.auth_key')=json_extract(j.application,'$.auth_key')
+          )
+      )`
+    ).bind(network, owner.id, etag, fingerprint),
     // A renewal may shorten the lease. Do not carry forward requests which
     // would now outlive the authorization for this generation.
     db.prepare(`DELETE FROM verified_notices WHERE network=? AND EXISTS (
@@ -36,7 +53,7 @@ export async function publish(db, fingerprint, lease, etag, members, body, owner
   ]);
   check(current.results.length, 403);
   check(current.results[0].etag === etag, 409);
-  return write.meta.changes === 1;
+  return write.meta.changes > 0;
 }
 
 const perRecipient = 16;

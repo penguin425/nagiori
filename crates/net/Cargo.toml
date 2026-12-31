@@ -9,3 +9,4 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ipnet = "2"
+nagiori-packet = { path = "../packet" }

@@ -1,7 +1,7 @@
 // Generate disposable signing keys in memory. Sign independently of the
-// Worker's validator and use real v3 domain strings for all three documents.
-import { createHash } from "node:crypto";
-import { ed25519 } from "@noble/curves/ed25519.js";
+// Worker's validator and use the protocol's versioned domain strings.
+import { createHash, randomBytes } from "node:crypto";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 
 const hex = bytes => Buffer.from(bytes).toString("hex");
@@ -41,11 +41,11 @@ export function signNotice(n) {
 
 export function fixture(generation = 2, ids = ["admin", "server"], rules = [
   { id: "test", action: "allow", src: "*", dst: "*", protocol: "any" },
-]) {
+], encode = JSON.stringify) {
   const issued = Math.floor(Date.now() / 1000) - 60, expires = issued + 3600;
   const common = { version: 3, network: "lab", generation, issued, expires };
   const renew_pub = hex(renew.ed.publicKey), renew_pq = hex(renew.pq.publicKey);
-  const payload = JSON.stringify({
+  const payload = encode({
     suite: "mesh-vpn/v3/tls13-secp384r1mlkem1024-ed25519-mldsa87",
     network: {
       nodes: ids.map(id => {
@@ -66,4 +66,67 @@ export function fixture(generation = 2, ids = ["admin", "server"], rules = [
     protocol: "tcp", port: 22, id: "0".repeat(32), issued: issued+10, expires: issued+180,
   });
   return { document: { manifest, lease }, item };
+}
+
+// Construct the path payload before signing so invalid-policy tests exercise
+// the Worker after it has verified both the owner and renewal signatures.
+export function pathFixture(generation, update, encode = JSON.stringify, ids) {
+  return fixture(generation, ids, undefined, config => {
+    const { network } = config;
+    Object.assign(config, { payload_version: 4, path_policy: "adaptive",
+      relay: "192.0.2.1:52200", rekey_seconds: 120 });
+    Object.assign(network, { cidr: "10.250.0.0/24", mtu: 1280 });
+    for (const [i, peer] of network.nodes.entries()) {
+      peer.public_key = hex(x25519.keygen().publicKey);
+      peer.ip = "10.250.0." + (i + 2);
+      peer.endpoint = "192.0.2." + (i + 2) + ":51100";
+    }
+    update(config);
+    return encode(config);
+  });
+}
+
+export function peerRelayFixture(generation, update = () => {}, encode, ids = ["admin", "server", "laptop"]) {
+  return pathFixture(generation, config => {
+    config.payload_version = 5;
+    config.peer_relay = { node: "admin", bytes_per_second: 1048576 };
+    update(config);
+  }, encode, ids);
+}
+
+// Create an owner invitation and a separate, signed node application. The
+// overrides allow testing valid proofs over unauthorized or stale fields.
+export function joinFixture(current, certificate, {
+  token = hex(randomBytes(32)), invite = {}, request_id = hex(randomBytes(16)),
+  public_key = hex(x25519.keygen().publicKey),
+} = {}) {
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  const issued = Math.floor(Date.now() / 1000) - 1;
+  const i = {
+    network: "lab", origin: "https://example.invalid", node: "tablet",
+    generation: current.lease.generation, manifest_hash: current.lease.manifest_hash,
+    issued, expires: issued + 600, digest: digest(token), ...invite,
+  };
+  Object.assign(i, sign(owner, ["nagiori/v3/invite/1", i.network, i.origin, i.node,
+    i.generation, i.manifest_hash, i.issued, i.expires, i.digest]));
+  const applicant = node(i.node);
+  const auth_key = hex(applicant.ed.publicKey) + hex(applicant.pq.publicKey);
+  const proof = ["nagiori/v3/join/1", i.digest, i.network, i.origin, i.node, i.generation,
+    i.manifest_hash, request_id, public_key, auth_key, certificate];
+  const application = { invite: i, request_id, public_key, auth_key, certificate, ...sign(applicant, proof) };
+  const fingerprint = digest(JSON.stringify(proof));
+  return {
+    submission: { token, application }, fingerprint,
+    snapshot(generation = i.generation + 1, changes = {}) {
+      return pathFixture(generation, ({ network }) => {
+        Object.assign(network.nodes.at(-1), { public_key, auth_key }, changes);
+      }, JSON.stringify, ["admin", "server", i.node]).document;
+    },
+    approval({ lease }, changes = {}) {
+      const a = { network: i.network, request_id, fingerprint, generation: lease.generation,
+        manifest_hash: lease.manifest_hash, ...changes };
+      return { ...a, ...sign(owner, ["nagiori/v3/enroll/1", a.network, a.request_id,
+        a.fingerprint, a.generation, a.manifest_hash]) };
+    },
+  };
 }

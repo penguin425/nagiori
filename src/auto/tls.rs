@@ -25,6 +25,16 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) type Key = Zeroizing<[u8; 32]>;
+pub(super) struct Negotiated {
+    pub id: String,
+    pub key: Key,
+    pub probe: Key,
+    pub relay_probe: Option<Key>,
+    pub mtu_probe: Option<Key>,
+    pub peer_relay: Option<Key>,
+    pub fec: Option<Key>,
+}
+
 const GROUP: &str = "SecP384r1MLKEM1024";
 const CLIENT_PROOF: &str = "EXPORTER-mesh-vpn-v3-client-proof";
 const SERVER_PROOF: &str = "EXPORTER-mesh-vpn-v3-server-proof";
@@ -50,6 +60,10 @@ struct Peer {
     ip: Ipv4Addr,
 }
 pub(super) struct Session {
+    pub(super) compare_paths: bool,
+    pub(super) discover_mtu: bool,
+    pub(super) peer_relay: bool,
+    pub(super) adaptive_fec: bool,
     ctx: SslContext,
     local: String,
     peers: BTreeMap<String, Peer>,
@@ -126,6 +140,10 @@ impl Session {
             },
         );
         Ok(Self {
+            compare_paths: false,
+            discover_mtu: false,
+            peer_relay: false,
+            adaptive_fec: false,
             ctx: ctx.build(),
             local: local.into(),
             peers,
@@ -140,7 +158,35 @@ impl Session {
         ip: Ipv4Addr,
         client: bool,
         target: Option<&str>,
-    ) -> Result<(String, Key, Key)> {
+    ) -> Result<Negotiated> {
+        self.exchange(io, ip, client, target, self.binding)
+    }
+
+    pub(super) fn negotiate_direct<T: Read + Write>(
+        &self,
+        io: T,
+        ip: Ipv4Addr,
+        client: bool,
+        target: &str,
+        epoch: u64,
+    ) -> Result<Negotiated> {
+        let binding = Sha256::new()
+            .chain_update(b"nagiori/g09/tls/v1\0")
+            .chain_update(self.binding)
+            .chain_update(epoch.to_be_bytes())
+            .finalize()
+            .into();
+        self.exchange(io, ip, client, Some(target), binding)
+    }
+
+    fn exchange<T: Read + Write>(
+        &self,
+        io: T,
+        ip: Ipv4Addr,
+        client: bool,
+        target: Option<&str>,
+        binding: [u8; 32],
+    ) -> Result<Negotiated> {
         let mut stream = SslStream::new(Ssl::new(&self.ctx)?, io)?;
         if client {
             stream.connect()?
@@ -167,12 +213,7 @@ impl Session {
         } else {
             (&peer.id, &self.local)
         };
-        let context = Sha256::digest(serde_json::to_vec(&(
-            SUITE,
-            self.binding,
-            initiator,
-            responder,
-        ))?);
+        let context = Sha256::digest(serde_json::to_vec(&(SUITE, binding, initiator, responder))?);
         let export = |stream: &SslStream<T>, label: &str| -> Result<Key> {
             let mut out = Zeroizing::new([0; 32]);
             stream
@@ -214,7 +255,33 @@ impl Session {
         }
         let key = export(&stream, PSK)?;
         let probe = export(&stream, "EXPORTER-mesh-vpn-v3-direct-path")?;
-        Ok((peer.id.clone(), key, probe))
+        // Export locally after both proofs. No negotiation bytes or changes
+        // to existing WireGuard and direct-path key material.
+        let relay_probe = self
+            .compare_paths
+            .then(|| export(&stream, "EXPORTER-mesh-vpn-v3-relay-probe"))
+            .transpose()?;
+        let mtu_probe = self
+            .discover_mtu
+            .then(|| export(&stream, "EXPORTER-mesh-vpn-v3-mtu-probe"))
+            .transpose()?;
+        let peer_relay = self
+            .peer_relay
+            .then(|| export(&stream, "EXPORTER-mesh-vpn-v3-peer-relay"))
+            .transpose()?;
+        let fec = self
+            .adaptive_fec
+            .then(|| export(&stream, "EXPORTER-mesh-vpn-v3-fec"))
+            .transpose()?;
+        Ok(Negotiated {
+            id: peer.id.clone(),
+            key,
+            probe,
+            relay_probe,
+            mtu_probe,
+            peer_relay,
+            fec,
+        })
     }
 }
 

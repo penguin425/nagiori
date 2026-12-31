@@ -1,10 +1,12 @@
 import { authority } from "./authority.js";
+import { eventTenant } from "./tenants.js";
 import { validDeadline } from "./session.js";
 export { default } from "./worker.js";
 
 const RECHECK_MS = 60_000;
 
-function authorizedUntil(members, { node, fingerprint, deadline }) {
+function authorizedUntil({ members, hub }, { node, fingerprint, deadline, scope }) {
+  if (scope !== hub) return 0;
   const member = members.get(fingerprint);
   if (!member || member.node_id !== node || !validDeadline(deadline)) return 0;
   const expires = Math.min(deadline, member.lease_expires * 1000);
@@ -28,15 +30,16 @@ export class NetworkEvents {
   }
 
   async members() {
-    const { id, floor } = await authority(this.env);
-    const { results } = await this.env.DB.prepare(`
+    const env = await eventTenant(this.env, this.ctx.id);
+    const { id, floor } = await authority(env);
+    const { results } = await env.DB.prepare(`
       SELECT c.fingerprint, c.node_id, s.lease_expires FROM verified_snapshots s JOIN clients c
         ON c.node_id IN (SELECT value FROM json_each(s.members))
       WHERE s.authority=? AND s.generation>=? AND s.network=? AND s.version=3
         AND s.lease_issued<=unixepoch() AND s.lease_expires>unixepoch()
         AND c.role='node' AND c.active=1`
-    ).bind(id, floor, this.env.NETWORK_ID).all();
-    return new Map(results.map(row => [row.fingerprint, row]));
+    ).bind(id, floor, env.NETWORK_ID).all();
+    return { members: new Map(results.map(row => [row.fingerprint, row])), hub: env.scope?.hub };
   }
 
   // Keep the earliest check across connections. The alarm is for idle
@@ -55,8 +58,9 @@ export class NetworkEvents {
     if (!node || !fingerprint || !validDeadline(deadline) || request.headers.get("Upgrade") !== "websocket") {
       return new Response(null, { status: 403 });
     }
-    const session = { node, fingerprint, deadline };
-    const expires = authorizedUntil(await this.members(), session);
+    const active = await this.members();
+    const session = { node, fingerprint, deadline, scope: active.hub };
+    const expires = authorizedUntil(active, session);
     if (!expires) return new Response(null, { status: 403 });
     await this.schedule(expires);
     if (!validDeadline(expires)) return new Response(null, { status: 403 });

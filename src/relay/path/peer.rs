@@ -608,8 +608,8 @@ mod tests {
             .unwrap()
             .candidate = Some(to);
         let mut end = Channel::new(Zeroizing::new([99; 32]));
-        let first = end.check(PROBE, a, b, [4; 16]).unwrap();
-        let reciprocal = end.check(PROBE, b, a, [5; 16]).unwrap();
+        let first = end.check(PROBE, a, b, random()?).unwrap();
+        let reciprocal = end.check(PROBE, b, a, random()?).unwrap();
         let mut wg = [0u8; 32];
         wg[0] = 4;
         let inject = |p: &mut Paths, src, bytes: &[u8], t| -> Result<()> {
@@ -668,13 +668,16 @@ mod tests {
         peer.next_peer_probe = START + PROBE_INTERVAL;
         let channel = peer.route.as_mut().unwrap().peer_channel.as_mut().unwrap();
         channel.host_until = START + DIRECT_LIFE;
-        channel.pending = Some(([4; 16], START));
+        let challenge = random()?;
+        let unrelated = random()?;
+        assert_ne!(challenge, unrelated);
+        channel.pending = Some((challenge, START));
         peer.stats.peer_relay_probes.as_mut().unwrap().sent();
         let mut remote_key = Channel::new(Zeroizing::new([9; 32]));
-        let ack = remote_key.check(ECHO, remote, local, [4; 16]).unwrap();
-        let wrong_nonce = remote_key.check(ECHO, remote, local, [3; 16]).unwrap();
+        let ack = remote_key.check(ECHO, remote, local, challenge).unwrap();
+        let wrong_nonce = remote_key.check(ECHO, remote, local, unrelated).unwrap();
         let mut wrong_key = Channel::new(Zeroizing::new([7; 32]));
-        let forged = wrong_key.check(ECHO, remote, local, [4; 16]).unwrap();
+        let forged = wrong_key.check(ECHO, remote, local, challenge).unwrap();
         for (seq, inner) in [(1, forged), (2, wrong_nonce), (3, ack), (4, ack)] {
             let delivery = wrap(DELIVERY, remote, local, seq, &inner, 7);
             assert!(p.inbound(&s, via, &delivery, START)?.is_none());

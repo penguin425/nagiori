@@ -2,16 +2,16 @@
 
 **English** · [日本語](nagiori-design.ja.md) · [PDF](nagiori-design.pdf)
 
-**For design review | Rev. 0.5 | December 17, 2026**
+**Rev. 0.5 | v0.5.0-rc.1 | December 31, 2026**
 
 nagiori connects nodes at home or at work while preserving existing DNS settings, firewall rules and LAN routes. An administrator approves nodes and traffic rules. Each node independently verifies the configuration it receives and the identity of its peers.
 
 > **Design criteria**\
 > An attacker who takes over the distribution server must still be unable to enroll a node or broaden SSH access. Users must be able to inspect proposed changes to their operating system before connecting.
 
-### What v0.4.1 supports
+### What to try in v0.5.0-rc.1
 
-After manual enrollment, v3 nodes can [sync signed configurations and receive connection requests](sync.md). A request grants no access. In relay mode, data can travel directly between peers. Initial key exchange and rekeying still use the relay over TCP.
+From the source tree, run [`make dev`](development.md) to review a pending device, sign its approval and publish a new generation. This local lab uses temporary credentials and creates no VPN interfaces. Live Cloudflare and physical desktop testing remain open.
 
 ### How to read this document
 
@@ -30,7 +30,7 @@ After manual enrollment, v3 nodes can [sync signed configurations and receive co
 | 28–31 | Configuration sync and peer connectivity | Who authorizes changes and how do peers connect? |
 | 32–33 | Operations and acceptance tests | What evidence do we need before deployment? |
 
-Rev. 0.5 identifies this document. Chapters 01–15 set design goals, 16–25 describe the prototype, and 26–33 compare v0.4.1 (`d7bd567`) with the proposed design. See the [verification record](verification.md) for measured results.
+Rev. 0.5 is the design revision. Chapters 01–15 define goals and 16–25 describe the prototype. Chapters 26–27 retain the v0.4.1 baseline. Chapters 28–33 distinguish proposals from development results through this candidate. See the [verification record](verification.md).
 
 ## 01 Scope and requirements
 
@@ -82,7 +82,7 @@ flowchart TB
 
 ### Server isolation
 
-The distribution server stores signed documents and connection requests. Chapter 04 proposes adding enrollment requests. The renewal authority stores the latest owner-approved generation separately and shares no database or administrator credentials with the distributor. Each node pins the owner’s public keys.
+The distribution server stores signed documents and connection requests. Development builds also store the signed enrollment applications described in Chapter 04. The renewal authority stores the latest owner-approved generation separately and shares no database or administrator credentials with the distributor. Each node pins the owner’s public keys.
 
 > **Impact of an outage**\
 > During a distribution outage, established traffic can continue only while the path, verified manifest, lease and peer keys remain valid. Stop affected traffic as soon as any required authorization or key expires.
@@ -113,9 +113,11 @@ The design protects application traffic, node private keys, the mapping between 
 
 ## 04 Initial enrollment and management API
 
-v0.4.1 requires [manual enrollment](auto.md). In the proposed flow, an invitation lets a node apply. The owner signs membership and policy changes. Chapter 21 covers local approval of new permissions.
+v0.4.1 requires [manual enrollment](auto.md). In the development build, an invitation lets a node apply. The owner signs membership and policy changes. Chapter 21 covers local approval of new permissions.
 
-### Proposed enrollment flow
+> **Development update beyond v0.4.1 (G01).** [Single-use enrollment](enrollment.md) adds a device to an existing v3 network. Each applicant needs a dedicated, CA-verified mTLS leaf certificate and private key in advance. The certificate must be unregistered. The owner retains sole authority to approve membership. The Worker does not issue client certificates. The client can generate a separate TLS key and certificate signing request with `join-csr`. Automatic certificate issuance remains a proposed extension.
+
+### Enrollment flow
 
 1. **Pin trust anchors.** The owner creates the network ID and signing keys (Chapters 16 and 19). The node administrator verifies the ID, distribution URL, TLS trust information and owner key fingerprints independently. The distributor cannot replace pinned keys.
 2. **Generate keys locally.** Create separate WireGuard, node authentication and TLS client keys. Keep private keys on the node. Bind proof of possession to the application.
@@ -123,12 +125,15 @@ v0.4.1 requires [manual enrollment](auto.md). In the proposed flow, an invitatio
 4. **Verify all public keys.** The owner checks a fingerprint covering the network ID, all submitted public keys and the request ID through an independent channel, then reviews the virtual IP, groups and ACL impact.
 5. **Approve enrollment.** The owner signs a new generation and sends it to the renewal authority. The node verifies its own entry and the lease before activation. The WireGuard handshake confirms possession of the peer’s traffic key.
 
-### Enrollment proposals and existing distribution endpoints
+### Enrollment and distribution endpoints
 
 | Operation | Status and authentication | Purpose |
 |---|---|---|
-| POST /v1/joins | Proposed. Server-authenticated TLS, invitation, certificate signing request and node public keys | Issue a request ID and a certificate for enrollment only |
-| GET /v1/me | Proposed. Mutual TLS (mTLS) with the applicant’s certificate | Show only the applicant’s status. Reapply after rejection |
+| `POST /v1/joins` | Development. Applicant mTLS, signed invitation, token and signed application | Consume one invitation and store one pending application. The node supplies the request ID. |
+| `GET /v1/me` | Development. Applicant mTLS | Return only this applicant's request ID and status. |
+| `GET /v1/joins/<request_id>` | Development. Publisher mTLS | Retrieve one pending application for offline review. |
+| `POST /v1/reject` | Development. Publisher mTLS | Reject a pending application. Its invitation remains spent. |
+| `POST /v1/enroll` | Development. Publisher mTLS and offline owner grant | Register the approved certificate only against a current signed snapshot matching the grant and device keys. |
 | GET /v1/snapshot | v0.4.1. Registered node certificate over mTLS and current membership | Fetch the signed manifest and lease for local verification |
 | POST /v1/publish | v0.4.1. Publisher certificate over mTLS | Publish a snapshot subject to generation and lease checks. Nodes verify signatures |
 
@@ -318,6 +323,8 @@ The initial release leaves the OS resolver unchanged. The planned extension will
 For v3, v0.4.1 supports file delivery and optional [Cloudflare Workers and D1 sync](sync.md). Chapter 28 also proposes a self-hosted SQLite service. Keep lease renewal in a separate administrative domain and owner keys offline.
 
 ### Proposed CLI workflow
+
+The example below sketches the longer-term interface. See [the enrollment guide](enrollment.md) for the current commands and required arguments.
 
 ```text
 # Apply from the client node and wait for the owner's approval
@@ -655,7 +662,7 @@ For a demo, `nagiori demo --dir lab --pq auto --relay 192.0.2.1:52200` automatic
 
 ## 24 Reviewing ACLs in the local management console
 
-Before changing a configuration, administrators can check which nodes would gain access to which services. The console runs locally on the node and lets administrators view signed configurations and prepare unsigned proposals.
+Before changing a configuration, administrators can check which nodes would gain access to which services. The local `--snapshot` viewer lets administrators inspect signed configurations and prepare unsigned proposals on the node.
 
 ```text
 nagiori console --state lab/admin --snapshot lab/snapshot.json
@@ -678,7 +685,33 @@ At each startup, the console generates a token and passes it to the browser in t
 For example, expanding access to TCP port 22 from administrative nodes to all nodes allows previously blocked connections from ordinary nodes. Review the additional permissions before handing over the draft, even if the number of rules stays the same.
 
 > **Who finalizes changes**\
-> The console cannot sign, approve or apply changes or rewrite private keys. The owner reviews the draft in the CLI and signs a new generation. The renewal authority issues a lease and delivers the snapshot by file or [sync](sync.md). Chapter 21 covers local approval.
+> The snapshot viewer cannot sign, approve or apply changes or rewrite private keys. The owner reviews the draft in the CLI and signs a new generation. The renewal authority issues a lease and delivers the snapshot by file or [sync](sync.md). Chapter 21 covers local approval.
+
+### Membership management in v0.5.0-rc.1 (G03)
+
+The [membership console](management.md) fixes one role at startup. The offline owner issues single-use invitations, checks the application fingerprint through an independent channel and reviews changes to effective access before signing an addition or removal. The publisher uses a separate mTLS session to list, export or reject applications, publish signed changes, activate approved devices and disable API access. Nodes still approve expanded access locally.
+
+The publisher sees the published generation, lease expiry and counts of active and disabled API credentials. These counts cannot establish whether a peer has fetched or applied a change or is connected.
+
+### Disposable local lab
+
+[`make dev`](development.md) starts five loopback consoles for the owner, publisher, administrator, operator and viewer. Miniflare runs the Worker, D1 and the notification object. A local TLS gateway checks client certificates against a temporary CA. The sample network has three members and one pending application. Press Ctrl+C to stop the services and remove the lab. Keep session URLs private. The lab brings these roles together only for testing.
+
+### Organization boundaries and device reports (G04, G05)
+
+[Organization mode](organizations.md) can serve several networks from one Worker. Each network has a dedicated HTTPS hostname, D1 database, client certificate issuer and pair of owner keys. At the edge, use the verified mTLS issuer key identifier and HTTPS origin to select a route. Check its organization, network, issuer, origin and owner pin against D1. Isolate queues, audit records and optional WebSocket objects by network. Check the object ID and session scope again after hibernation. For the original single-network mode, leave the D1 identity table empty. Reapply the schema in both modes before upgrading.
+
+The remote management roles use dedicated mTLS certificates. A `viewer` reads summaries, an `operator` can also fetch and reject applications or disable API access, and an `administrator` can additionally manage other team roles. None of these roles can sign or publish configurations. Keep the offline owner and the publisher separate.
+
+A network can require MFA for all three roles and the publisher. The external identity provider authenticates the user and issues a short-lived access token bound to the mTLS leaf certificate (RFC 8705). The Worker verifies the signature with pinned provider keys and checks the issuer, token lifetime, MFA claim and certificate binding. The audience must match the network origin exactly. Authentication must be less than five minutes old. A token grants no role. The network's D1 requirement and Worker policy must agree before management requests can proceed.
+
+In organization mode, a node can set `"report_status": true` in its [sync configuration](sync.md) to report the exact ETag after local verification and acceptance. Compare the latest report with the current snapshot, including lease renewals. If a node sends no report, whether it applied the snapshot remains unknown. A report is an endpoint claim and cannot establish tunnel connectivity or extend authorization.
+
+### Restore protection and release verification in development builds (G05, G06)
+
+Before restoring D1, [quarantine the affected network](recovery.md) at the Worker, drain active requests and preserve external evidence. Verify the exported copy against a trusted checkpoint before and after committing a new random recovery marker. An expired lease requires a fresh signed renewal on the same authorized manifest. The Worker checks the external marker, generation and audit floors, lease issue time and MFA requirement. Advance the external record after revocations. Changes since the last checkpoint require independent reconciliation.
+
+Release tags also require Worker and sync tests. The publisher signs GitHub provenance for the archives and checksum file. Verify each signed subject against the workflow, tag and commit before publication. Users can [verify a download](release-verification.md) offline with independent trust material and [check host cleanup](platform-check.md) without including addresses in reports. Native code signing, notarization, privilege separation and independent audits remain separate acceptance requirements.
 
 ## 25 Connecting on Windows and macOS
 
@@ -706,7 +739,7 @@ Windows and macOS use their native virtual network interfaces. Both platforms sh
 
 Rev. 0.5 reviews [v0.4.1 at `d7bd567`](https://github.com/penguin425/nagiori/tree/d7bd56774663d1e066d42ac3345a05a906d890269c14e7e978feea6e6c964e03). The version numbers refer to the design and the software respectively. The right-hand column in Chapters 26–27 defines work still to be accepted.
 
-**0 of 12 complete.** Six gaps have a partial implementation, two have only prerequisites in place and four are unimplemented. Completion requires all listed conditions and the corresponding tests in Chapter 33. The review calls for changes and a repeat assessment.
+**v0.4.1 baseline · 0 of 12 complete.** Six gaps have a partial implementation, two have only prerequisites in place and four are unimplemented. Completion requires all listed conditions and the corresponding tests in Chapter 33. The review calls for changes and a repeat assessment.
 
 | ID and priority | Evidence in v0.4.1 | Completion criteria |
 |---|---|---|
@@ -723,7 +756,7 @@ P0 covers the isolated, relay-free demonstration. P1 is required before operatin
 
 ## 27 Connectivity and relay gaps
 
-**A direct data path can still depend on a relay.** In the current NAT mode, the relay supplies observed endpoints and carries end-to-end TLS over TCP for the initial key exchange and every rekey. WireGuard data can move to direct UDP. Fixed endpoints can avoid the relay when a peer is already reachable over TCP.
+**A direct data path can still depend on a relay.** In v0.4.1 relay mode, the relay supplies observed endpoints and carries end-to-end TLS over TCP for the initial key exchange and every rekey. WireGuard data can move to direct UDP. Fixed endpoints can avoid the relay when a peer is already reachable over TCP.
 
 | ID and priority | Evidence in v0.4.1 | Completion criteria |
 |---|---|---|
@@ -762,9 +795,11 @@ A separate operator portal could use [Cloudflare Tunnel](https://developers.clou
 
 ## 29 Enrollment, distribution and revocation
 
-### Enrollment proposal
+### Single-use invitations in development builds
 
-Consume the invitation atomically as in Chapter 04. Bind proof of key possession to the request and network. The owner checks fingerprints independently and approves the new generation. The initial permissions become the device's local baseline only after review. Replacing the device keys requires fresh approval. The current release still requires manual enrollment.
+The offline owner signs an invitation for one new node ID, the HTTPS origin and the current network generation and manifest hash. The invitation lasts at most ten minutes. The Worker checks the token against its signed digest, verifies the owner's signatures and the applicant's Ed25519 and ML-DSA-87 proofs, and checks that the mTLS certificate matches the application. D1 atomically claims the digest for one application. D1 retains no raw token. Pending applicants receive no snapshots, peer candidates or connection requests.
+
+The owner independently verifies the application fingerprint and reviews the proposed permissions. The offline signature on the next manifest and a separate signed grant bind approval to the exact device and generation. The publisher distributes the signed snapshot with a valid lease before activating the grant. The invited node uses `join-status --snapshot`, `review` and `approve` to establish its initial local baseline. A change to either enrolled VPN key disables the corresponding API credential. Publishing a new generation that removes a device disables all its registered API credentials, including manual registrations. Re-adding the device ID leaves those credentials disabled. See [G01 operations](enrollment.md) for the full procedure.
 
 ### Current client behavior
 
@@ -783,6 +818,8 @@ On device loss, disable its API credentials, revoke its certificates, remove the
 
 ## 30 Outbound requests and NAT traversal
 
+> **Development update beyond v0.4.1 (G08).** [`nat-check` and `observer`](traversal.md) provide an explicit, one-attempt exchange over a shared IPv4 UDP socket. The observer checks the mapped address using a STUN cookie and signs the peer's offer for the requesting node. Both parties sign their consent and fresh challenges with their configured Ed25519 keys. Both must opt into the exact signed LAN pair. No VPN data may flow from this result. The separate G09 requirements in Chapter 31 remain mandatory before activation.
+
 ### What a request does today
 
 A device behind NAT obtains notifications through its own outbound HTTPS connection. The sender signs the network, generation, manifest hash, peer IDs, protocol, port, request ID and timestamps with Ed25519 and ML-DSA-87. Both endpoints check the ACL. The recipient verifies both signatures and records accepted IDs locally. A valid request produces a notification only. It cannot start SSH, open a port or establish a UDP path.
@@ -792,13 +829,15 @@ Requests live for at most 180 seconds and expire no later than the sender's leas
 ### Requirements before attempting a direct connection
 
 1. **Admit fairly.** Check authorization, signatures and validity before assigning shared capacity, or isolate unverified work. Bound work per sender, recipient and network. Keep capacity available for other authorized senders. Record replay decisions durably through expiry.
-2. **Obtain consent.** Both peers must agree to this attempt under the current signed policy. A future candidate exchange must authenticate the network, generation, manifest, peers, request ID, sequence, endpoints, readiness and expiration. Reject stale or reused information. No candidate API exists today.
+2. **Obtain consent.** Both peers must agree to this attempt under the current signed policy. Candidate exchange must authenticate the network, generation, manifest, peers, request ID, sequence, endpoints, readiness and expiration. Reject stale or reused information. The v0.4.1 notification API cannot exchange candidates.
 3. **Limit destinations.** Use explicitly allowed LAN addresses or externally observed addresses from [STUN](https://www.rfc-editor.org/rfc/rfc8489). Require evidence tying an address to its claimant. Exclude disallowed ports, the local device, loopback, link-local, multicast, broadcast, VPN ranges and private ranges outside explicit local consent. Discard old candidates on network changes.
 4. **Confirm reachability.** Use the same UDP socket for discovery and direct checks. Bound candidates, retries, time and bytes. Before address validation, avoid response amplification. Verify a fresh challenge in both directions. Keep the result provisional until peer authentication and the final path check in Chapter 31.
 
 A NAT may assign different ports for different destinations. A valid STUN observation can therefore fail for the actual peer. Report the failure and respect the signed path policy.
 
 ## 31 Direct key exchange and relay selection
+
+> **Development update beyond v0.4.1 (G09).** [`up --nat-peer`](direct.md) connects one explicitly selected pair on a signed `direct-only` network. Each peer keeps the UDP socket used for G08 discovery. A bounded byte stream over UDP carries the existing hybrid TLS 1.3 exchange with mutual Ed25519 authentication and ML-DSA-87 proofs. Both peers revalidate the path with separate key material before installing a WireGuard PSK. Subsequent rekeys need no observer. The endpoints stay pinned, so a changed mapping requires a fresh start. QUIC remains deferred. Legacy relay mode still depends on TCP for every exchange.
 
 ### Proposed exchange on a verified UDP path
 
@@ -811,15 +850,16 @@ UDP reachability says nothing about TCP reachability or peer identity. In today'
 3. Check handshake size, amplification limits, packet separation on the shared socket and support on each OS. Subject every changed address, including connection migration, to the same policy and validation. Disable migration if this cannot be enforced.
 4. Rekey directly while the configuration and lease remain valid. Never extend the previous key on failure. Stop by the earliest applicable deadline, including three intervals from the **start** of the last successful exchange. If the transport cannot meet a requirement, leave G09 open and reject the weaker negotiation.
 
-### Proposed signed policy
+### Signed path policy
 
 | Owner policy | Allowed behavior |
 |---|---|
 | Direct only | No relay registration, key exchange or data via relay. Coordination and STUN may assist discovery. Stop if direct checks fail. |
 | Relay allowed | Prefer direct. Use only approved alternatives in the signed order. Return to direct after revalidation. |
 | Relay only | No exchange of direct candidates or direct probes. Stop if no authorized relay remains. |
+| Adaptive | Each sender can prefer the signed relay over a verified direct path based on quality. Receive checks still apply. |
 
-Use a new signed document version for policies, relay lists and candidate authentication keys. Reject unknown versions. Keep the existing v3 semantics. Devices may restrict paths locally. Require fresh local consent to add a relay or lift a direct-path ban.
+The [v3 path policy](paths.md) uses signed payload version 4, or 5 for a designated peer relay. Upgrade all clients and the Worker first. A peer relay still requires the operator relay for key exchange. Adding a relay, lifting a direct ban or enabling adaptive routing requires local approval. Multiple operator relays remain a proposal.
 
 ## 32 Operations and service costs
 
@@ -851,19 +891,19 @@ At 60-second intervals, 16 nodes make 23,040 polls per day before jitter, includ
 
 ## 33 Acceptance tests for the proposed design
 
-Keep T01–T10. These additional tests assess v0.4.1 against the proposed requirements. **None has passed in full.** Partial evidence covers only the behavior named below. See the [verification record](verification.md) for prior measurements.
+Keep T01–T10. No additional test passed in full on v0.4.1. The table identifies subsequent development results separately. Each result covers only the stated conditions. See the [verification record](verification.md) for prior measurements.
 
 | Test and scope | Evidence today | Required result in an isolated test |
 |---|---|---|
-| T11 · G01 | Not run | Concurrent use of one invitation creates one application. Verify key possession. Disclose no snapshots or candidates before approval. |
-| T12 · G02 | Partial · sync and expiry | Only valid renewal extends a lease. Verify publication continuity, rollback rejection and revocation before 304 on both reads. Denial stops forwarding. |
-| T13 · G07 | Partial · signed requests | Maintain fair service. Replayed, expired, misdirected or altered requests and candidates grant no access and trigger no probes. Revoke an active session and confirm hints stop. |
-| T14 · G08 | Unmet · relay-assisted only | Behind two compatible NATs with no relay, verify two-way UDP on the shared socket. No forbidden traffic or amplification. |
-| T15 · G09 | Unmet · TCP relay needed | Establish without a relay. Stop coordination and STUN. Preserve a flow through two rekeys with zero relay traffic. Reject identity, proof or generation mismatches. Enforce Chapter 31 deadlines. |
-| T16 · G03, G04 | Unmet | Use matching device names in two organizations and vary roles. Prevent cross-tenant access and new traffic before required approvals. |
-| T17 · G05 | Partial · node rollback checks | Restore an older database after revocation. Preserve revocations and replay records. Identify disconnected nodes and stop forwarding at expiry. |
-| T18 · G06 | Partial · Linux and builds | Test crash recovery, route restoration and privilege separation on supported hardware. Verify publisher signatures and close major audit findings. |
-| T19 · G10 | Partial · path switching | Repeat outages and recovery across networks under all three policies. No forbidden paths or ACL changes. |
-| T20 · G11, G12 | Not run | Test peer, operator and HTTPS relays, UDP blocking, IPv6, path MTU and opt-in port mapping separately. Keep encryption and policy intact. Stop safely when unsupported. |
+| T11 · G01 | Partial in development. [Local Worker and SQLite tests](enrollment.md) verified concurrent use, both signature checks, pending isolation, rejection and revocation. Live Cloudflare and desktop certificate workflows remain untested. | Concurrent use of one invitation creates one application. Verify key possession. Disclose no snapshots or candidates before approval. |
+| T12 · G02 | Partial. [Local mTLS tests](development.md) cover signed snapshots, conditional polling and denial after credential removal. | Only valid renewal extends a lease. Verify publication continuity, rollback rejection and revocation before 304 on both reads. Denial stops forwarding. |
+| T13 · G07 | Partial. Local tests cover signed delivery, duplicate suppression and WebSocket closure on disable. | Maintain fair service. Replayed, expired, misdirected or altered requests and candidates grant no access and trigger no probes. Revoke an active session and confirm hints stop. |
+| T14 · G08 | v0.4.1 used a relay. The [development IPv4 lab](traversal.md#t14-verification) passed all eight isolated cases. Physical NAT testing remains open. | Behind two compatible NATs with no relay, verify two-way UDP on the shared socket. No forbidden traffic or amplification. |
+| T15 · G09 | v0.4.1 required TCP relay behind NAT. In the [isolated Linux lab](direct.md), `tests/direct.py` with `--loss` dropped the first key exchange datagram. The peers connected, kept one TCP flow across two rekeys after observer shutdown, blocked traffic on key expiry and recovered without a relay. | Establish without a relay. Stop coordination and STUN. Preserve a flow through two rekeys with zero relay traffic. Reject identity, proof or generation mismatches. Enforce Chapter 31 deadlines. |
+| T16 · G03, G04 | Partial in development. Local tests cover matching node names in two organizations, role restrictions, D1 binding swaps, WebSocket isolation, credential retirement and certificate-bound MFA for all management roles with a test issuer. Live Cloudflare and external provider validation remain open. | Use matching device names in two organizations and vary roles. Prevent cross-tenant access and new traffic before required approvals. |
+| T17 · G05 | Partial in development. [Local D1 rehearsals](recovery.md) cover quarantine, exact comparison, seal rotation, lost decisions, expired lease renewal and minimum audit position. Live recovery with real peers remains open. | Restore an older database after revocation. Preserve revocations and replay records. Identify disconnected nodes and stop forwarding at expiry. |
+| T18 · G06 | Partial in development. [Release gates](release-verification.md) tested with simulated decisions. [Linux preflight and desktop fixtures](platform-check.md) passed. Check provenance on the published files separately. Physical desktop teardown remains unverified. | Test crash recovery, route restoration and privilege separation on supported hardware. Verify publisher signatures and close major audit findings. |
+| T19 · G10 | Partial. [Linux path tests](paths.md) cover switching in isolation. Tests on physical networks remain open. | Repeat outages and recovery across networks under all four policies. No forbidden paths or ACL changes. |
+| T20 · G11, G12 | Partial. Peer relaying and IPv4 MTU probes have lab coverage. HTTPS relay and IPv6 remain open. | Test peer, operator and HTTPS relays, UDP blocking, IPv6, path MTU and opt-in port mapping separately. Keep encryption and policy intact. Stop safely when unsupported. |
 
 Evaluate P0 with T11–T15, P1 with T16–T19 and each P2 extension with T20. Record the build, generation, link type, path changes and failure reasons. Include failed attempts in direct success rates. Report median and p95 connection time, recovery time and relay bytes.

@@ -1,6 +1,20 @@
-# nagiori 0.4.0 verification record
+# nagiori verification record
 
 **English** · [日本語](verification.ja.md)
+
+## v0.5.0-rc.1 local verification
+
+The Linux x86-64 candidate passed 194 Rust tests, 11 separately run loopback tests, 81 Worker tests, 61 Python tests and [`make dev-test`](development.md). These results describe local checks before publication. They cover only part of [T11–T20](nagiori-design.md#acceptance-tests).
+
+| Area | Observed result |
+|---|---|
+| Enrollment and management | Five consoles used distinct credentials. In Chromium, the owner signed a pending application, the publisher activated it and both the administrator and the new device confirmed approval. |
+| Sync and notifications | Loopback mTLS rejected missing and cross-lab certificates. Miniflare served the signed snapshot and a conditional HTTP 304. The Durable Object sent only `sync`. A permitted TCP 443 request reached the recipient once. Disabling API credentials blocked the next fetch, recorded an audit event and closed the WebSocket with code 1008. |
+| [Recovery](recovery.md) and [host checks](platform-check.md) | Local Wrangler D1 rehearsals covered ordinary recovery and expired lease replacement. Linux preflight and Windows and macOS fixtures passed. |
+
+The lab creates no VPN tunnel. Live Cloudflare mTLS, external MFA, D1 Time Travel, real-network NAT behavior and desktop teardown on physical devices remain outside these results. The release tests simulated GitHub decisions. Follow [release verification](release-verification.md) to check the actual archives against the published tag.
+
+## Historical v0.4.0 results
 
 Tests ran on December 16, 2026 (Japan time), on Debian 13 x86-64 with Linux 6.18.64, Rust 1.100.1 and OpenSSL 3.5.7. The [README](../README.md) lists the commands. These results cover a single host and offer no guarantee of performance or security over the internet.
 

@@ -4,6 +4,10 @@
 
 When the owner signs a v3 configuration that specifies a relay, nodes open outbound connections for key exchange. Pairs that can establish a direct path send data directly. You do not need to configure UDP port forwarding. Each network uses one relay. All nodes must be able to reach it over both TCP and UDP at the same IPv4 address and port. Networks that block all UDP, provide only IPv6 or require an HTTP proxy for all traffic are unsupported.
 
+The steps below use the original direct-first behavior. On upgraded auto networks, add `--path-policy relay-allowed`, `--path-policy relay-only` or `--path-policy adaptive` to the owner’s `sign` command to make the [path policy explicit](paths.md#signed-path-policy). Adaptive mode measures both paths and can send over the relay even with a working direct path. Relay-only suppresses direct traffic. Direct-only requires fixed endpoints and omits the relay entirely.
+
+To authorize one additional node to forward traffic, see [Peer Relay setup and consent](paths.md#peer-relay). Logs distinguish `mode=peer-relay` from the operator path `mode=relay`.
+
 ## Run the isolated Linux tests
 
 In addition to the [Linux test prerequisites](../README.md), you need iptables and kernel SNAT support. The tests set up independent source address translation for three nodes and start a relay in a separate network namespace. The test addresses and private keys last only for the duration of the test.

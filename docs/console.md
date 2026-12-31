@@ -2,7 +2,11 @@
 
 **English** · [日本語](console.ja.md)
 
-The console reads a signed snapshot on a device. You can inspect the network map, device groups, key fingerprints, configuration generation, lease expiration and access rules. You can also preview how a rule change would affect the registered devices.
+This guide covers the `--snapshot` viewer. It reads a signed snapshot on a device. You can inspect the network map, device groups, key fingerprints, configuration generation, lease expiration and access rules. You can also preview how a rule change would affect the registered devices.
+
+For invitations, device approval and revocation, see [membership management (G03)](management.md). Development builds offer separate loopback sessions for the offline owner (`--owner-origin` with `--outbox`) and the publisher (`--publisher-config`). A node session cannot switch roles.
+
+For [team access (G04)](organizations.md), `--operator-config` opens a separate loopback console that queries the remote API with its own mTLS certificate. The server assigns `viewer`, `operator` or `administrator` permissions. The session uses public owner keys and opens no node, owner or renewal state.
 
 ## Start a disposable Linux demo
 
@@ -32,11 +36,11 @@ The v0.4.1 binaries include the English console shown above. The v0.4.0 binaries
 
 When you finish, press Ctrl+C in the terminal and close the tab. The demo directory contains private keys for every role. Keep it protected until you securely dispose of it.
 
-## What the console can access
+## What the snapshot viewer can access
 
-The console reads only the local node’s state and the snapshot you supply. That snapshot may belong to a newer generation the node has yet to accept. The preview compares your draft with the rules in that snapshot. Use `nagiori review` separately for local approval. Use the CLI for v2 key distribution and rotation.
+The viewer reads only the local node’s state and the snapshot you supply. That snapshot may belong to a newer generation the node has yet to accept. The preview compares your draft with the rules in that snapshot. Use `nagiori review` separately for local approval. Use the CLI for v2 key distribution and rotation.
 
-For each API request, the server checks signatures, generation, expiration and device membership. It binds each review to the signed configuration and the edited rules. The API cannot accept, sign, distribute or apply a configuration. It cannot run privileged commands or return private keys or relay tickets. Local administrators, browser extensions and anyone who can read the console URL are part of the trust boundary.
+For each API request, the server checks signatures, generation, expiration and device membership. It binds each review to the signed configuration and the edited rules. The viewer API cannot accept, sign, distribute or apply a configuration. It cannot run privileged commands or return private keys or relay tickets. Local administrators, browser extensions and anyone who can read the console URL are part of the trust boundary.
 
 ## Test the console
 

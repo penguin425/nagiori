@@ -8,14 +8,14 @@ The [CI and release workflow](https://github.com/penguin425/nagiori/actions/work
 
 1. If the version is changing, update `version` in the `[package]` section of the root `Cargo.toml`. Run `cargo check` to update `Cargo.lock` and include both files in the same pull request.
 2. Wait for the pull request checks and all four platform builds to pass, then merge into `main`.
-3. Verify the commit you want to release and push a single tag. The example below assumes the package version is `0.4.1` and the tag `v0.4.1` is still available.
+3. Verify the commit you want to release and push a single tag. The example below assumes the package version is `0.5.0-rc.1` and the tag `v0.5.0-rc.1` is still available.
 
 ```sh
 git switch main
 git pull --ff-only origin main
 git log -1 --oneline
-git tag -a v0.4.1 -m "nagiori 0.4.1"
-git push origin refs/tags/v0.4.1
+git tag -a v0.5.0-rc.1 -m "nagiori 0.5.0-rc.1"
+git push origin refs/tags/v0.5.0-rc.1
 ```
 
 A tag such as `v0.4.1` creates a regular release. A tag such as `v0.5.0-rc.1` creates a prerelease that GitHub will exclude from **Latest**. The workflow does not support build metadata such as `+build`.
@@ -24,13 +24,15 @@ To test the release process without publishing, open **Actions → CI and releas
 
 Publication stops if the tag and version disagree, a check fails, an archive is missing, or the tag moves or disappears during the build. Moving a tag cannot update an existing release. For a temporary failure, inspect any draft left by the interrupted run before retrying in Actions. Use a new version to correct a published release.
 
-Only the tag publish job has write access. After verifying the four build artifacts, it uses GitHub Actions OIDC and Sigstore to sign a build provenance attestation for the four archives and their checksum file. GitHub stores the attestation in the repository. If signing fails, publication stops. The job never checks out or runs project code.
+Only the tag publish job has write access. After verifying the four build artifacts, it uses GitHub Actions OIDC and Sigstore to sign a build provenance attestation for the four archives and their checksum file. GitHub stores the attestation in the repository. It also attaches the signed bundle as `nagiori-<version>-attestation.jsonl`. Before publication GitHub CLI must verify the repository, signing workflow, tag, source commit, SLSA provenance v1 predicate and hosted runner for each of the five subjects. Failed signing, verification or checksum comparison stops publication. The job never checks out or runs project code.
 
 The rules protecting `main` do not cover tags. Restrict creation, updates and deletion of `v*` tags with GitHub rulesets. An attestation identifies the workflow and source commit. It cannot establish that the code was reviewed or is safe.
 
 ## Verify a download
 
 Download the archive for your platform and `nagiori-<version>-SHA256SUMS.txt` from the same release.
+
+Follow the [verification CLI guide](release-verification.md) for a single online or offline check. Obtain the verifier from a trusted source before opening any archive.
 
 ### Verify the publisher
 
@@ -52,22 +54,22 @@ Stop if either verification fails. OS installers and GitHub's automatically gene
 
 ### Check the SHA-256 digest
 
-The filename examples use v0.4.1. Substitute your downloaded version.
+The filename examples use v0.5.0-rc.1. Substitute your downloaded version.
 
 | Platform | Archive |
 |---|---|
-| Linux x86-64, built on Ubuntu 24.04 | `nagiori-0.4.1-linux-x86_64.tar.gz` |
-| Windows x64 | `nagiori-0.4.1-windows-x86_64.zip` |
-| macOS 13 or later on Apple Silicon | `nagiori-0.4.1-macos-arm64.tar.gz` |
-| macOS 13 or later on Intel | `nagiori-0.4.1-macos-x86_64.tar.gz` |
+| Linux x86-64, built on Ubuntu 24.04 | `nagiori-0.5.0-rc.1-linux-x86_64.tar.gz` |
+| Windows x64 | `nagiori-0.5.0-rc.1-windows-x86_64.zip` |
+| macOS 13 or later on Apple Silicon | `nagiori-0.5.0-rc.1-macos-arm64.tar.gz` |
+| macOS 13 or later on Intel | `nagiori-0.5.0-rc.1-macos-x86_64.tar.gz` |
 
 On Linux, run the following command in your download directory. It checks the archives present there and skips files for other platforms. Confirm that the output lists your archive as `OK`.
 
 ```sh
-sha256sum --check --ignore-missing nagiori-0.4.1-SHA256SUMS.txt
+sha256sum --check --ignore-missing nagiori-0.5.0-rc.1-SHA256SUMS.txt
 ```
 
-On macOS, use `shasum -a 256 nagiori-0.4.1-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.4.1-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.**
+On macOS, use `shasum -a 256 nagiori-0.5.0-rc.1-macos-arm64.tar.gz`, substituting the Intel filename if appropriate. In Windows PowerShell, use `Get-FileHash .\nagiori-0.5.0-rc.1-windows-x86_64.zip -Algorithm SHA256`. Compare the result with the corresponding line in the checksum file. **Do not run the binary if the hashes differ.**
 
 ### Archive contents
 
@@ -85,6 +87,8 @@ Packet tests generate synthetic TCP and UDP traffic and malformed inputs. Each p
 NAGIORI_PACKET_SEED=12345 NAGIORI_PACKET_CASES=10000 cargo test --locked -p nagiori-packet tests::properties
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
+
+Release tags and manual runs also require the reusable Worker and sync tests, including local recovery, mTLS enrollment, roles, reports, MFA and notification fallback. The manual run adds a native demo and [read-only network preflight](platform-check.md) on each build host. It never opens a tunnel.
 
 ### Dependency audit
 

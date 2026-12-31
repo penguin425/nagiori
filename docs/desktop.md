@@ -2,6 +2,8 @@
 
 **English** · [日本語](desktop.ja.md)
 
+For a local baseline and redacted evidence before and after a test, use the [read-only interface and route observer](platform-check.md).
+
 This experimental CLI uses Wintun on Windows and utun on macOS. Both platforms handle setup directly without the Linux TUN launcher. On startup, the CLI creates a virtual interface, assigns the node's IPv4 address and adds a `/32` route to each peer. It leaves DNS, the default route and firewall settings unchanged.
 
 **Use an isolated lab.** The desktop engine runs with the administrative privileges needed to configure the network. The privilege separation available on Linux has yet to be implemented on desktop platforms. See the [verification record](verification.md) for the extent of testing on real machines.

@@ -4,7 +4,7 @@
 
 ## v0.5.0-rc.1 local verification
 
-The Linux x86-64 candidate passed 194 Rust tests, 11 separately run loopback tests, 81 Worker tests, 61 Python tests and [`make dev-test`](development.md). These results describe local checks before publication. They cover only part of [T11–T20](nagiori-design.md#acceptance-tests).
+The Linux x86-64 candidate passed 195 Rust tests, 11 separately run loopback tests, 81 Worker tests, 61 Python tests and [`make dev-test`](development.md). These results describe local checks before publication. They cover only part of [T11–T20](nagiori-design.md#acceptance-tests).
 
 | Area | Observed result |
 |---|---|

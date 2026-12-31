@@ -4,7 +4,7 @@
 
 ## v0.5.0-rc.1 のローカル検証
 
-Linux x86-64 のリリース候補版で、Rust 試験194件、個別実行のループバック試験11件、Worker 試験81件、Python 試験61件、[`make dev-test`](development.ja.md) に合格した。公開前のローカル試験であり、[T11〜T20](nagiori-design.ja.md#acceptance-tests) の一部を検証した。
+Linux x86-64 のリリース候補版で、Rust 試験195件、個別実行のループバック試験11件、Worker 試験81件、Python 試験61件、[`make dev-test`](development.ja.md) に合格した。公開前のローカル試験であり、[T11〜T20](nagiori-design.ja.md#acceptance-tests) の一部を検証した。
 
 | 分野 | 確認したこと |
 |---|---|

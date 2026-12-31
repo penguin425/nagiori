@@ -127,9 +127,14 @@ impl Channel {
         valid(packet, &self.key) && self.sequence.rx.accept(f.seq)
     }
 
-    fn check(&mut self, kind: u8, src: Id, dst: Id, nonce: Id) -> Option<[u8; CHECK_BYTES]> {
+    fn check(&mut self, kind: u8, src: Id, dst: Id, challenge: Id) -> Option<[u8; CHECK_BYTES]> {
+        // Outer forwarding frames have a reserved zero field. Inner probes
+        // and echoes always carry a nonzero endpoint challenge.
+        if challenge == ZERO {
+            return None;
+        }
         let mut frame = self.sequence.frame(kind, src, dst, &[]);
-        frame.nonce = nonce;
+        frame.nonce = challenge;
         let mut buf = [0; CHECK_BYTES];
         frame.encode(&mut buf, &self.key).ok()?;
         Some(buf)
@@ -576,6 +581,16 @@ mod tests {
         .encode(&mut [0; MAX_PACKET], &Zeroizing::new([key; 32]))
         .unwrap()
         .to_vec()
+    }
+
+    #[test]
+    fn reserved_field_cannot_be_sent_as_a_peer_challenge() {
+        let mut channel = Channel::new(Zeroizing::new([9; 32]));
+        let (a, b) = (identity("laptop"), identity("server"));
+        for kind in [PROBE, ECHO] {
+            assert!(channel.check(kind, a, b, ZERO).is_none());
+        }
+        assert_eq!(channel.sequence.tx, 0);
     }
 
     #[test]

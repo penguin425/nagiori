@@ -67,7 +67,9 @@ fn identity(id: &str) -> Id {
 }
 
 fn random() -> Result<Id> {
-    let mut bytes = ZERO;
+    // ZERO is reserved on the wire. Only return a fully populated OS
+    // challenge, and fail the operation if the entropy source fails.
+    let mut bytes = Id::default();
     OsRng
         .try_fill_bytes(&mut bytes)
         .map_err(|_| anyhow::anyhow!("UDP challenge entropy unavailable"))?;

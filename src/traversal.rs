@@ -165,6 +165,61 @@ fn transient(error: &std::io::Error) -> bool {
     )
 }
 
+/// Optional activation of a single direct peer. Requiring the complete
+/// argument set prevents an incomplete NAT configuration starting TCP.
+#[derive(clap::Args)]
+pub(crate) struct DirectArgs {
+    /// Experimental single-peer UDP key exchange on a signed direct-only network.
+    #[arg(long, value_name="NODE", requires_all=["observer","observer_key","nat_port"], conflicts_with="ticket")]
+    nat_peer: Option<String>,
+    /// Application flow used to authorize discovery. The signed ACL governs the VPN.
+    #[arg(long, requires="nat_peer", value_parser=clap::value_parser!(u16).range(1..))]
+    nat_port: Option<u16>,
+    /// Protocol of the discovery flow (default tcp).
+    #[arg(long, requires="nat_peer", value_parser=["tcp","udp"])]
+    nat_protocol: Option<String>,
+    /// Consent as the recipient of this discovery flow.
+    #[arg(long, requires = "nat_peer")]
+    nat_accept: bool,
+    /// Self-hosted UDP observer address for initial discovery.
+    #[arg(long, requires = "nat_peer")]
+    observer: Option<Addr>,
+    /// Verified observer public key (64 hex characters).
+    #[arg(long, requires = "nat_peer")]
+    observer_key: Option<String>,
+    /// Also allow the signed private LAN pair on the same /24.
+    #[arg(long, requires = "nat_peer")]
+    allow_lan: bool,
+    /// Isolated TEST-NET addresses only.
+    #[arg(long, requires = "nat_peer")]
+    lab: bool,
+}
+
+impl DirectArgs {
+    pub(crate) fn check(
+        self,
+        state: &std::path::Path,
+        listen: Option<Addr>,
+    ) -> Result<Option<Check>> {
+        let Some(peer) = self.nat_peer else {
+            return Ok(None);
+        };
+        Ok(Some(Check {
+            state: state.into(),
+            peer,
+            accept: self.nat_accept,
+            protocol: self.nat_protocol.unwrap_or_else(|| "tcp".to_owned()),
+            port: self.nat_port.context("missing --nat-port")?,
+            observer: self.observer.context("missing --observer")?,
+            observer_key: self.observer_key.context("missing --observer-key")?,
+            bind_ip: listen.map(|s| *s.ip()).filter(|ip| !ip.is_unspecified()),
+            allow_lan: self.allow_lan,
+            lab: self.lab,
+        }))
+    }
+}
+pub(crate) use client::{connect, preflight, Candidate};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,58 +282,3 @@ mod tests {
         }
     }
 }
-
-/// Optional activation of a single direct peer. Requiring the complete
-/// argument set prevents an incomplete NAT configuration starting TCP.
-#[derive(clap::Args)]
-pub(crate) struct DirectArgs {
-    /// Experimental single-peer UDP key exchange on a signed direct-only network.
-    #[arg(long, value_name="NODE", requires_all=["observer","observer_key","nat_port"], conflicts_with="ticket")]
-    nat_peer: Option<String>,
-    /// Application flow used to authorize discovery. The signed ACL governs the VPN.
-    #[arg(long, requires="nat_peer", value_parser=clap::value_parser!(u16).range(1..))]
-    nat_port: Option<u16>,
-    /// Protocol of the discovery flow (default tcp).
-    #[arg(long, requires="nat_peer", value_parser=["tcp","udp"])]
-    nat_protocol: Option<String>,
-    /// Consent as the recipient of this discovery flow.
-    #[arg(long, requires = "nat_peer")]
-    nat_accept: bool,
-    /// Self-hosted UDP observer address for initial discovery.
-    #[arg(long, requires = "nat_peer")]
-    observer: Option<Addr>,
-    /// Verified observer public key (64 hex characters).
-    #[arg(long, requires = "nat_peer")]
-    observer_key: Option<String>,
-    /// Also allow the signed private LAN pair on the same /24.
-    #[arg(long, requires = "nat_peer")]
-    allow_lan: bool,
-    /// Isolated TEST-NET addresses only.
-    #[arg(long, requires = "nat_peer")]
-    lab: bool,
-}
-
-impl DirectArgs {
-    pub(crate) fn check(
-        self,
-        state: &std::path::Path,
-        listen: Option<Addr>,
-    ) -> Result<Option<Check>> {
-        let Some(peer) = self.nat_peer else {
-            return Ok(None);
-        };
-        Ok(Some(Check {
-            state: state.into(),
-            peer,
-            accept: self.nat_accept,
-            protocol: self.nat_protocol.unwrap_or_else(|| "tcp".to_owned()),
-            port: self.nat_port.context("missing --nat-port")?,
-            observer: self.observer.context("missing --observer")?,
-            observer_key: self.observer_key.context("missing --observer-key")?,
-            bind_ip: listen.map(|s| *s.ip()).filter(|ip| !ip.is_unspecified()),
-            allow_lan: self.allow_lan,
-            lab: self.lab,
-        }))
-    }
-}
-pub(crate) use client::{connect, preflight, Candidate};

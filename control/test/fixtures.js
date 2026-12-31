@@ -110,16 +110,19 @@ export function joinFixture(current, certificate, {
   Object.assign(i, sign(owner, ["nagiori/v3/invite/1", i.network, i.origin, i.node,
     i.generation, i.manifest_hash, i.issued, i.expires, i.digest]));
   const applicant = node(i.node);
-  const auth_key = hex(applicant.ed.publicKey) + hex(applicant.pq.publicKey);
+  // The wire field auth_key contains the two public verification keys.
+  // Fingerprint the public enrollment transcript exactly as the CLI does.
+  const verificationKeys = hex(applicant.ed.publicKey) + hex(applicant.pq.publicKey);
   const proof = ["nagiori/v3/join/1", i.digest, i.network, i.origin, i.node, i.generation,
-    i.manifest_hash, request_id, public_key, auth_key, certificate];
-  const application = { invite: i, request_id, public_key, auth_key, certificate, ...sign(applicant, proof) };
+    i.manifest_hash, request_id, public_key, verificationKeys, certificate];
+  const application = { invite: i, request_id, public_key, auth_key: verificationKeys,
+    certificate, ...sign(applicant, proof) };
   const fingerprint = digest(JSON.stringify(proof));
   return {
     submission: { token, application }, fingerprint,
     snapshot(generation = i.generation + 1, changes = {}) {
       return pathFixture(generation, ({ network }) => {
-        Object.assign(network.nodes.at(-1), { public_key, auth_key }, changes);
+        Object.assign(network.nodes.at(-1), { public_key, auth_key: verificationKeys }, changes);
       }, JSON.stringify, ["admin", "server", i.node]).document;
     },
     approval({ lease }, changes = {}) {

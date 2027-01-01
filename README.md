@@ -4,9 +4,7 @@
 
 nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes automatically rotate shared keys using hybrid post-quantum key exchange. In relay mode, nodes behind NAT try a direct path and fall back to your own relay for encrypted traffic.
 
-**[v0.5.0-rc.2](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2)** adds redacted NAT diagnostics, D1 recovery tests and native routing checks. Try the [local demo](#try-the-management-consoles-locally) or read the [changelog](CHANGELOG.md).
-
-The **v0.5.0-rc.3 development branch** tests [live API suspension](docs/edge-check.md), [double NAT and direct rekey](docs/direct.md) and [desktop tunnel cleanup](docs/platform-check.md). Use the development checkout for these tests. The demo commands below use the published rc.2 release.
+**[v0.5.0-rc.3](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.3)** adds tests for [suspending API access during a live connection](docs/edge-check.md), [direct rekeying behind double NAT](docs/direct.md) and [desktop tunnel cleanup](docs/platform-check.md). Try the [local demo](#try-the-management-consoles-locally) or read the [changelog](CHANGELOG.md).
 
 **For isolated testing only.** The key exchange and additional authentication used in v3 have not been independently audited. Keep production networks and sensitive data out of the test environment.
 
@@ -18,7 +16,7 @@ The **v0.5.0-rc.3 development branch** tests [live API suspension](docs/edge-che
 
 In v3, **each affected node must approve new access** even when the administrator has signed the change. If adding a laptop to a group would grant SSH access to a server, both the laptop and the server can review that specific permission. Revocations take effect without another approval.
 
-| Feature | [nagiori 0.5.0-rc.2 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| Feature | [nagiori 0.5.0-rc.3 with v3](docs/auto.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
 | Configuration | Manual setup, then [single-use invitations](docs/enrollment.md) for new devices. [Signed sync](docs/sync.md) or file delivery | Managed coordination service | Hosted or self-hosted management server |
 | Access control | First matching allow or deny rule. Nodes approve new access locally | [Grants and ACLs](https://tailscale.com/docs/features/access-control/grants/grants-explained) combine matching permissions | Policies between groups |
@@ -44,7 +42,7 @@ Design Rev. 0.5 lists the remaining work on [management and configuration (G01â€
 On Linux or macOS, install the [development tools](docs/development.md). The demo needs the full source tree. If you already have the RC checkout, run just `make dev` from its root.
 
 ```sh
-git clone --branch v0.5.0-rc.2 --depth 1 https://github.com/penguin425/nagiori.git
+git clone --branch v0.5.0-rc.3 --depth 1 https://github.com/penguin425/nagiori.git
 cd nagiori
 make dev
 ```
@@ -55,7 +53,7 @@ Miniflare runs the Worker, D1 and WebSocket notifications locally with temporary
 
 ## Get started on Linux
 
-Download and unpack the [Linux RC archive](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2) or build from the source checkout above. Run the examples from the `nagiori` directory.
+Download and unpack the [Linux RC archive](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.3) or build from the source checkout above. Run the examples from the `nagiori` directory.
 
 A source build requires stable Rust, Cargo, a C toolchain, pkg-config, and OpenSSL 3.5 or later with development headers (`libssl-dev` on Debian). The following build links to the system's `libssl.so.3` and `libcrypto.so.3`. To bundle OpenSSL as the release builds do, install Perl and make, then add `--features vendored-openssl` to the build command.
 

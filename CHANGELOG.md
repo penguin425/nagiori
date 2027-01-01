@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0-rc.3 (unreleased)
+## [0.5.0-rc.3](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.3)
 
 - Use [`--watch-revocation`](docs/edge-check.md) to observe an existing notification channel during an administrator's suspension of a disposable API credential. Confirm that conditional polling and reconnection are denied.
 - Rehearse [live policy enforcement](docs/sync.md) on three isolated Linux nodes while the WebSocket is disconnected and reconnects are blocked.

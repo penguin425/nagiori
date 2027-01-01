@@ -2,7 +2,7 @@
 
 **English** · [日本語](verification.ja.md)
 
-## v0.5.0-rc.3 development verification
+## v0.5.0-rc.3 pre-release checks
 
 The desktop rehearsal tests the **published rc.2 binaries**. The Linux runs below use the rc.3 development checkout. Both provide partial evidence only.
 

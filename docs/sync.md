@@ -2,7 +2,7 @@
 
 **English** · [日本語](sync.ja.md)
 
-**Version scope.** Use the Worker and clients from the same source revision. The rc.2 checks use the rc.1 API and schema. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+**Version scope.** Use the Worker and clients from the same source revision. The rc.2 and rc.3 checks use the rc.1 API and schema. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
 
 For a quiet test deployment, run the [read-only control API checks](edge-check.md) with an enrolled certificate, an unregistered certificate and a snapshot already verified by the Rust client. You can rehearse the checks locally with `make dev-test`.
 

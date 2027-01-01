@@ -54,7 +54,10 @@ bin/nagiori up --state server --snapshot snapshot.json --interface mesh0 \
 ```sh
 cargo build --release --locked --features vendored-openssl
 python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative > nat-results.json
+python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative --double-nat > double-nat-results.json
 ```
+
+`--double-nat` を付けたコマンドでは、各端末の外側に[通信事業者を模したNAT](traversal.ja.md#t14の検証)を追加して両試験を繰り返す。1段目だけの記録では `double_nat` が `false`、2段の記録では `true` であることを確認する。両方の記録でT14とT15がそれぞれ `pass` であることを確認する。2段の試験には**新しく作成したネットワーク名前空間内**でIPv4転送を有効にする権限が必要。ホストの転送設定は変更しない。
 
 試験したリビジョン、終了コード、1行のJSONを一緒に保存する。JSONには試験範囲、T14とT15それぞれの結果、指定したオプションが入る。子プロセスのログ、アドレス、端末ID、鍵、ファイルパスは出力しない。終了コード `0` は両試験合格、`1` は少なくとも一方が失敗または時間切れ、`2` は前提条件や引数の問題で実行できなかったことを示す。`not_run` は未検証とする。rootで再実行しない。
 
@@ -65,7 +68,7 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/direct.py target/release/nagiori --loss --negative
 ```
 
-隔離環境でカーネルのSNATを2系統使い、それぞれの往復を確認した後に一時的な観測サーバーを起動する。中継は起動しない。鍵を設定するたびに `path=direct-udp` を確認する。ファイアウォールのカウンターでG08の探索回数上限を検査し、鍵交換パケットの破棄数も個別に計測する。
+2段の詳細試験を実行する場合は上のコマンドに `--double-nat` を追加する。隔離環境で各段のUDPアドレスとポートの変換、元のソケットへの応答を確認した後に一時的な観測サーバーを起動する。中継は起動しない。鍵を設定するたびに `path=direct-udp` を確認する。ファイアウォールのカウンターでG08の探索回数上限を検査し、鍵交換パケットの破棄数も個別に計測する。
 
 | 試験 | 合格条件 |
 |---|---|

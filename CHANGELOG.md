@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.5.0-rc.2 (unreleased)
+## 0.5.0-rc.3 (unreleased)
+
+- Use [`--watch-revocation`](docs/edge-check.md) to observe an existing notification channel during an administrator's suspension of a disposable API credential. Confirm that conditional polling and reconnection are denied.
+- Rehearse [live policy enforcement](docs/sync.md) on three isolated Linux nodes while the WebSocket is disconnected and reconnects are blocked.
+- Add [double NAT](docs/traversal.md) to the isolated discovery and direct rekey tests. Verify both port translations and return paths.
+- Exercise normal and forced shutdown of a real desktop tunnel in a separate [disposable VM lab](docs/platform-check.md). The lab tests the published rc.2 binaries.
+- The wire protocol, signed configuration format and D1 schema remain unchanged.
+
+## [0.5.0-rc.2](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2)
 
 - Check an authorized [staging API](docs/edge-check.md) against a locally verified snapshot. `make dev-test` runs the same checks over loopback mTLS and tests loss of access after revocation.
 - Rehearse [recovery](docs/recovery.md) on fresh local D1 databases. Two incomplete restores must fail before any activation plan can be issued.

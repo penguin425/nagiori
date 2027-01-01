@@ -162,17 +162,24 @@ jobs:
       - name: Exercise direct paths and rekey in isolated Linux namespaces
         if: runner.os == 'Linux'
         run: |
-          status=0
-          report=$(python -B tests/nat_acceptance.py "target/$TARGET/release/nagiori" --loss --negative) || status=$?
-          echo "$report"
-          if [[ "$status" == 2 ]]; then
-            jq -se 'length == 1 and (.[0] | .result == "unavailable" and
-              (.reason == "namespace_preflight" or .reason == "tun_unavailable"))' <<< "$report" >/dev/null
-            echo "::warning::T14/T15 unavailable on this runner. No NAT acceptance result."
-            echo "T14/T15 unavailable. Run the isolated NAT suite on a compatible Linux host." >> "$GITHUB_STEP_SUMMARY"
-          else
-            exit "$status"
-          fi
+          for double in false true; do
+            flags=(--loss --negative)
+            if [[ "$double" == true ]]; then flags+=(--double-nat); fi
+            status=0
+            report=$(python -B tests/nat_acceptance.py "target/$TARGET/release/nagiori" "${flags[@]}") || status=$?
+            echo "$report"
+            if [[ "$status" == 2 ]]; then
+              jq -se 'length == 1 and (.[0] | .result == "unavailable" and
+                (.reason == "namespace_preflight" or .reason == "tun_unavailable"))' <<< "$report" >/dev/null
+              echo "::warning::T14/T15 unavailable for double_nat=$double. No acceptance result for this topology."
+              echo "Run T14/T15 with double_nat=$double on a compatible Linux host." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [[ "$status" != 0 ]]; then exit "$status"; fi
+            jq -se --argjson double "$double" 'length == 1 and (.[0] |
+              .result == "pass" and .double_nat == $double and .loss == true and .negative == true and
+              .checks.T14 == "pass" and .checks.T15 == "pass")' <<< "$report" >/dev/null
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: package-${{ matrix.target }}

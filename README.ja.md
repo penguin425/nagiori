@@ -4,9 +4,9 @@
 
 nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメッシュVPNです。v3 では量子耐性のある方式を組み合わせて通信鍵を自動更新します。中継モードでは NAT 配下の端末間で直接接続を試し、到達できない場合は自分で運用するサーバーが暗号化済みの通信を中継します。
 
-**[v0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)** では、ワンタイム招待、役割別の管理画面、署名済み経路方針を追加しました。[ローカルで管理画面を試す](#ローカルで管理画面を試す)手順と[変更履歴（英語）](CHANGELOG.md)を参照してください。
+**[v0.5.0-rc.2](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2)** では、NAT 診断結果の匿名化、D1 復旧試験、各 OS での起動前検査を追加しました。[ローカルで管理画面を試す](#ローカルで管理画面を試す)手順と[変更履歴（英語）](CHANGELOG.md)を参照してください。
 
-**開発中の v0.5.0-rc.2** では、管理 API、D1 復旧、NAT 越え、各 OS の経路設定の[受入試験](docs/verification.ja.md)を追加しました。検証にはこのソース一式を使ってください。下のデモ手順は公開済みの rc.1 用です。
+**開発中の v0.5.0-rc.3** では、[接続中の端末の API 利用停止](docs/edge-check.ja.md)、[二重 NAT と直接鍵更新](docs/direct.ja.md)、[実トンネルの終了処理](docs/platform-check.ja.md)を検証できます。これらの試験には開発版のソースを使います。下のデモ手順は公開済みの rc.2 用です。
 
 [基本設計書](docs/nagiori-design.ja.md) · [設計書PDF](docs/nagiori-design.ja.pdf) · [管理画面](docs/console.ja.md) · [検証結果](docs/verification.ja.md)
 
@@ -20,7 +20,7 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 nagiori の v3 では、管理者が署名した設定でも、**新たな通信を許可するには、影響を受ける端末での承認が必要です**。たとえば、グループ変更で SSH 接続が新たに許可される場合、送信元と接続先で差分を確認できます。許可の取り消しは追加承認なしで反映されます。
 
-| 比較項目 | [nagiori 0.5.0-rc.1・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
+| 比較項目 | [nagiori 0.5.0-rc.2・v3](docs/auto.ja.md) | [Tailscale](https://github.com/tailscale/tailscale) | [NetBird](https://github.com/netbirdio/netbird#key-features) |
 |---|---|---|---|
 | 管理と設定配布 | 初期構築後は[ワンタイム招待](docs/enrollment.ja.md)で端末を追加可能。[署名済み設定の同期](docs/sync.ja.md)または手動配布 | 公式サービスが各端末に配布 | クラウドまたは自前の管理サーバーが配布 |
 | アクセス制御 | 最初に一致した許可・拒否を適用。権限拡大は端末でも承認 | [Grants・ACL](https://tailscale.com/docs/features/access-control/grants/grants-explained) で許可を定義し、該当する許可を合算 | グループ間の通信をポリシーで管理 |
@@ -46,7 +46,7 @@ Tailscale と NetBird の欄は2026年12月16日時点の公開資料と実装�
 Linux または macOS で[開発ツール](docs/development.ja.md)とソース一式を用意します。リリース候補版のソースを取得済みなら、そのルートで `make dev` だけを実行します。
 
 ```sh
-git clone --branch v0.5.0-rc.1 --depth 1 https://github.com/penguin425/nagiori.git
+git clone --branch v0.5.0-rc.2 --depth 1 https://github.com/penguin425/nagiori.git
 cd nagiori
 make dev
 ```
@@ -57,7 +57,7 @@ Miniflare と一時的な mTLS 証明書で、Worker、D1、WebSocket 通知を�
 
 ## Linuxでソースから始める
 
-[Linux 向けリリース候補版](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)のアーカイブを展開するか、上で取得したソースからビルドする。以下の例は `nagiori` ディレクトリで実行する。
+[Linux 向けリリース候補版](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2)のアーカイブを展開するか、上で取得したソースからビルドする。以下の例は `nagiori` ディレクトリで実行する。
 
 Rust stable、Cargo、Cツールチェーン、pkg-config、OpenSSL 3.5以降の開発用ヘッダーを用意する。以下の手順でビルドした場合、実行時にOpenSSL 3.5以降の `libssl.so.3` と `libcrypto.so.3` が必要になる。GitHub Releases の配布版と同様に OpenSSL を組み込む場合は、Perl と make を用意し、`cargo build` に `--features vendored-openssl` を追加する。
 

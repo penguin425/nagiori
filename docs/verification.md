@@ -2,6 +2,19 @@
 
 **English** · [日本語](verification.ja.md)
 
+## v0.5.0-rc.3 development verification
+
+The desktop rehearsal tests the **published rc.2 binaries**. The Linux runs below use the rc.3 development checkout. Both provide partial evidence only.
+
+| Scope | Verified | Remaining field tests |
+|---|---|---|
+| T12–T13 · [API suspension](edge-check.md) | `make dev-test` verified a live WebSocket with a matching Pong, then an administrator disabled the device. The existing socket closed with 1008. Conditional sync, snapshot retrieval and a new upgrade returned 403. | Cloudflare edge mTLS, certificate revocation at the issuer and external MFA. |
+| T12–T13 · [Live sync](sync.md) | Three isolated Linux VPN nodes maintained traffic during a lost WebSocket and rejected upgrades. Polling applied the signed restriction, denying TCP 22 and retaining TCP 443. HTTP 403 stopped only the syncing node and released its routes. | Repeat across a real proxy with the deployed Worker. |
+| T14–T15 · [Double NAT](direct.md) | Single and double NAT passed the loss and refusal suites. The second setup verified distinct UDP translations at both hops and successful replies. The direct path rekeyed twice, expired during a key exchange outage and recovered. | Physical carrier and residential networks, shared public addresses and endpoint-dependent NAT. |
+| T18 · [Desktop tunnel lifecycle](platform-check.md) | [Hosted run 53091001243](https://github.com/penguin425/nagiori/actions/runs/53091001243) verified the rc.2 tag and commit, then exercised Wintun on Windows Server 2025 and utun on both macOS 15 architectures. Normal and forced shutdown passed all 12 checks on each platform. | Peer traffic, sleep and resume, network changes and physical device cleanup. |
+
+The [rc.2 release](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2) came from [5e93f2f](https://github.com/penguin425/nagiori/commit/5e93f2f8d583d12055f38f98b8f857c8dd49f91f095c0a7e74747c535e96bccc). The four archives and the checksum list passed [offline provenance verification](release-verification.md). The original GitHub Linux runner lacked namespace support. The NAT results come from a separate Linux host.
+
 ## v0.5.0-rc.2 acceptance checks
 
 Use a single source revision and record its commit ID with each result. These checks cover parts of [T11–T20](nagiori-design.md#acceptance-tests). A missing report, an inconclusive check or an unavailable prerequisite gives no acceptance evidence.

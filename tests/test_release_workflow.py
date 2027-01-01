@@ -71,9 +71,14 @@ class PublishGate(unittest.TestCase):
         blocks = re.findall(r"^        run: \|\n((?:          .*\n?)+)", self.build, re.MULTILINE)
         script, = (textwrap.dedent(block) for block in blocks if "tests/nat_acceptance.py" in block)
         self.assertIn("--loss --negative", script)
+        self.assertIn("--double-nat", script)
+        # A single-hop record cannot stand in for the two-hop run.
+        passed = '{"result":"pass","checks":{"T14":"pass","T15":"pass"},"loss":true,"negative":true,"double_nat":false}'
         # Only an explicit missing kernel capability may produce a warning.
         for status, report, expected in (
-            (0, '{"result":"pass"}', True),
+            (0, passed, True),
+            (0, '{"result":"pass"}', False),
+            (0, passed.replace('"T15":"pass"', '"T15":"fail"'), False),
             (1, '{"result":"fail"}', False),
             (2, '{"result":"unavailable","reason":"namespace_preflight"}', True),
             (2, '{"result":"unavailable","reason":"tun_unavailable"}', True),
@@ -82,12 +87,22 @@ class PublishGate(unittest.TestCase):
         ):
             with self.subTest(report=report), tempfile.TemporaryDirectory() as tmp:
                 summary = Path(tmp) / "summary"
-                cmd = 'python() { echo "$REPORT"; return "$STATUS"; }\n' + script
+                cmd = """python() {
+                    if [[ " $* " == *" --double-nat "* ]]; then
+                        echo "${REPORT/false/true}"
+                    else
+                        echo "$REPORT"
+                    fi
+                    return "$STATUS"
+                }
+                """ + script
                 proc = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", cmd], timeout=5,
                                       env=dict(TARGET="linux", REPORT=report, STATUS=str(status),
                                                GITHUB_STEP_SUMMARY=str(summary)), capture_output=True)
                 self.assertEqual(proc.returncode == 0, expected, proc.stderr)
                 self.assertEqual(summary.exists(), status == 2 and expected)
+                if status == 0 and expected:
+                    self.assertEqual(proc.stdout.splitlines(), [passed.encode(), passed.replace("false", "true").encode()])
 
     def test_reusable_control_tests_and_signing_are_prerequisites(self):
         control = (WORKFLOWS / "notifications.yml").read_text()

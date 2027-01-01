@@ -11,7 +11,8 @@
 Requires iproute2 and iptables. Discovery needs the length and u32 matches.
 FEC and direct path comparison also need statistic. Each of the three isolated clients performs
 kernel SNAT on its own outside link, with a distinct test address and UDP port.
-The relay runs in a fourth namespace. No external network or host rules are used.
+The relay runs in a fourth namespace. T14 and T15 can add a carrier router
+per client and a second isolated bridge. No external network or host rules are used.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -43,6 +44,11 @@ def external(name):
     return f"198.51.100.{index}", port + 3000
 
 
+def shared(name):
+    index, port = NODES[name]
+    return f"100.64.{index}.2", port + 1000
+
+
 def firewall(*args):
     return subprocess.check_output(["iptables", *args], timeout=5, text=True)
 
@@ -69,28 +75,81 @@ def verify_mtu_probes(ns, relay):
     print("PASS   IPv4 DF on all discovery probes including relay egress, admin passive", flush=True)
 
 
-def network(stack, discover):
+def bridge_link(fd, interface, bridge, uplink):
+    ip("link", "add", interface, "type", "veth", "peer", "name", uplink)
+    ip("link", "set", uplink, "netns", f"/proc/self/fd/{bridge}", pass_fds=(bridge,))
+    ip("link", "set", interface, "up")
+    switch(bridge)
+    ip("link", "set", uplink, "master", "br0")
+    ip("link", "set", uplink, "up")
+    switch(fd)
+
+
+def carrier_namespace(stack):
+    # Never enable forwarding in the caller's namespace. private_net checks
+    # both the new inode and the absence of any interfaces except loopback.
+    fd = private_net(stack)
+    switch(fd)
+    Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
+    return fd
+
+
+def add_carrier(stack, name, inside, outside):
+    index, _ = NODES[name]
+    gateway = f"100.64.{index}.1"
+    source, port = shared(name)
+    address, mapped = external(name)
+    router = carrier_namespace(stack)
+    bridge_link(router, "lan", inside, f"carrier{index}")
+    bridge_link(router, "wan", outside, f"carrier{index}")
+    ip("addr", "add", f"{gateway}/30", "dev", "lan")
+    ip("addr", "add", f"{address}/24", "dev", "wan")
+    ip("route", "add", f"{RELAY[0]}/32", "dev", "wan")
+    # Allow only the exact intermediate mapping in either direction.
+    # Unsolicited packets addressed to the outside port have no return mapping.
+    firewall("-P", "FORWARD", "DROP")
+    firewall("-A", "FORWARD", "-i", "lan", "-o", "wan", "-p", "udp",
+             "-s", source, "--sport", str(port), "-j", "ACCEPT")
+    firewall("-A", "FORWARD", "-i", "wan", "-o", "lan", "-p", "udp",
+             "-d", source, "--dport", str(port), "-j", "ACCEPT")
+    firewall("-A", "INPUT", "-i", "wan", "-p", "udp", "--dport", str(mapped), "-j", "DROP")
+    firewall("-t", "nat", "-A", "POSTROUTING", "-o", "wan", "-p", "udp",
+             "-s", source, "--sport", str(port), "-j", "SNAT", "--to-source", f"{address}:{mapped}")
+    return router, gateway
+
+
+def network(stack, discover, *, double_nat=False):
     ns = setup(stack)
     # setup leaves us in its newly created bridge namespace.
     bridge = os.open("/proc/self/ns/net", os.O_RDONLY)
     stack.callback(os.close, bridge)
+    outside = bridge
+    if double_nat:
+        outside = private_net(stack)
+        ip("link", "add", "br0", "type", "bridge")
+        ip("link", "set", "br0", "up")
     relay = private_net(stack)
-    ip("link", "add", "eth0", "type", "veth", "peer", "name", "uplink1")
-    ip("link", "set", "uplink1", "netns", f"/proc/self/fd/{bridge}", pass_fds=(bridge,))
+    bridge_link(relay, "eth0", outside, "uplink1")
     ip("addr", "add", f"{RELAY[0]}/24", "dev", "eth0")
     ip("addr", "add", "198.51.100.1/24", "dev", "eth0")
-    ip("link", "set", "eth0", "up")
     ip("link", "set", "lo", "up")
     if discover:
         count_mtu_probes()
-    switch(bridge)
-    ip("link", "set", "uplink1", "master", "br0")
-    ip("link", "set", "uplink1", "up")
+    carriers = {}
     for name, (idx, port) in NODES.items():
+        if double_nat:
+            carriers[name] = add_carrier(stack, name, bridge, outside)
         switch(ns[name])
-        address, mapped = external(name)
-        ip("addr", "add", f"{address}/24", "dev", "eth0")
-        ip("route", "replace", "198.51.100.0/24", "dev", "eth0", "src", f"192.0.2.{idx}")
+        if double_nat:
+            address, mapped = shared(name)
+            gateway = carriers[name][1]
+            ip("addr", "add", f"{address}/30", "dev", "eth0")
+            for dest in ("198.51.100.0/24", f"{RELAY[0]}/32"):
+                ip("route", "add", dest, "via", gateway, "dev", "eth0", "src", f"192.0.2.{idx}")
+        else:
+            address, mapped = external(name)
+            ip("addr", "add", f"{address}/24", "dev", "eth0")
+            ip("route", "replace", "198.51.100.0/24", "dev", "eth0", "src", f"192.0.2.{idx}")
         firewall("-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-p", "udp",
                  "--sport", str(port), "-j", "SNAT", "--to-source", f"{address}:{mapped}")
         firewall("-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-p", "tcp",
@@ -117,31 +176,35 @@ def network(stack, discover):
             firewall("-A", "OUTPUT", "-o", "eth0", "-p", "udp", "-d", target,
                      "--dport", str(dest), "-m", "length", "--length", "1000:1500",
                      *data, "-j", "ACCEPT")
+    for name, (router, gateway) in carriers.items():
+        verify_mapping(name, ns[name], router, gateway, shared(name))
+    for name, fd in ns.items():
+        verify_mapping(name, fd, relay, RELAY[0], external(name))
     return ns, relay
 
 
-def verify_mapping(ns, relay):
+def verify_mapping(name, client, receiver, address, expected):
     """Observe actual translations before starting nagiori. Use a separate receiver
     port so this preflight never establishes any of the direct peer mappings.
     """
-    switch(relay)
+    switch(receiver)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as observer:
-        observer.bind((RELAY[0], RELAY[1] - 1))
+        observer.bind((address, RELAY[1] - 1))
         observer.settimeout(5)
-        for name, (_, port) in NODES.items():
-            switch(ns[name])
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                sender.bind(("0.0.0.0", port))
-                sender.settimeout(4)
-                message = os.urandom(16)
-                sender.sendto(message, observer.getsockname())
-                received, addr = observer.recvfrom(64)
-                if received != message or addr != external(name):
-                    raise RuntimeError(f"{name}: unexpected UDP mapping {addr}")
-                observer.sendto(message, addr)
-                if sender.recvfrom(64) != (message, observer.getsockname()):
-                    raise RuntimeError(f"{name}: broken reverse mapping")
-                print(f"SNAT   {name} UDP {port} -> {addr[0]}:{addr[1]}", flush=True)
+        switch(client)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            index, port = NODES[name]
+            sender.bind((f"192.0.2.{index}", port))
+            sender.settimeout(4)
+            message = os.urandom(16)
+            sender.sendto(message, observer.getsockname())
+            received, addr = observer.recvfrom(64)
+            if received != message or addr != expected:
+                raise RuntimeError(f"{name}: unexpected UDP mapping {addr}")
+            observer.sendto(message, addr)
+            if sender.recvfrom(64) != (message, observer.getsockname()):
+                raise RuntimeError(f"{name}: broken reverse mapping")
+            print(f"SNAT   {name} UDP {port} -> {addr[0]}:{addr[1]}", flush=True)
 
 
 def start(stack, nagiori, lab, ns, relay, force_locally, stats, compare, legacy, discover, peer_lab,
@@ -971,7 +1034,6 @@ def run(nagiori, force_locally, quality, compare, legacy=None, policy=None, disc
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         os.environ["XTABLES_LOCKFILE"] = str(Path(tmp) / "xtables.lock")
         ns, relay = network(stack, discover)
-        verify_mapping(ns, relay)
         initial = {}
         for name, fd in ns.items():
             switch(fd)

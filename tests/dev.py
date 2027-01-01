@@ -122,20 +122,22 @@ def exercise(fields, lab):
     assert tag and get("laptop", "sync", {"If-None-Match": tag}, 304) == (tag, b"")
     print("PASS   mTLS, identity isolation, D1 snapshot and conditional polling")
 
+    command = [sys.executable, "-I", ROOT / "scripts/edge_check.py",
+               "--config", "laptop.json", "--denied-config", "spare.json",
+               "--snapshot", "laptop-current.json"]
+
     def edge_check(expected):
-        command = [sys.executable, "-I", ROOT / "scripts/edge_check.py",
-                   "--config", "laptop.json", "--denied-config", "spare.json",
-                   "--snapshot", "laptop-current.json", "--websocket"]
-        result = subprocess.run(command, cwd=lab, capture_output=True, timeout=60)
+        result = subprocess.run([*command, "--websocket"], cwd=lab, capture_output=True, timeout=60)
         assert result.returncode == expected and not result.stderr
         report = json.loads(result.stdout)
         assert report["result"] == ("pass" if expected == 0 else "fail")
         return report["checks"]
 
-    assert edge_check(0) == dict.fromkeys((
+    baseline = dict.fromkeys((
         "inputs", "sync", "snapshot", "sync_conditional", "sync_denied",
         "snapshot_conditional", "snapshot_denied", "websocket", "websocket_denied",
     ), True)
+    assert edge_check(0) == baseline
     print("PASS   read-only edge check with a Rust-verified reference and WebSocket upgrade")
 
     @contextlib.contextmanager
@@ -149,7 +151,7 @@ def exercise(fields, lab):
                 assert response.status == 101 and response.getheader("Upgrade").lower() == "websocket"
                 yield response.fp
 
-    with events("laptop") as laptop, events("server") as server:
+    with events("server") as server:
         subprocess.run([fields["Binary"], "request", "--state", "laptop", "--config", "laptop.json",
                         "--peer", "server", "--protocol", "tcp", "--port", "443"],
                        cwd=lab, capture_output=True, check=True, timeout=30)
@@ -164,12 +166,27 @@ def exercise(fields, lab):
         assert not subprocess.check_output(sync_command, cwd=lab, timeout=30), "duplicate delivery"
         action = {"base": admin["digest"], "node": "laptop", "confirm": "laptop"}
         clients["Viewer"]("disable", action, expect=403)
-        clients["Administrator"]("disable", action)
-        denied(lab, port, "laptop")
-        assert edge_check(1) == {"inputs": True, "sync": False}
-        # Miniflare can take 10 seconds to forward a hibernatable socket's
-        # close. Access to D1 must already be denied during this interval.
-        assert laptop.read(4) == b"\x88\x02\x03\xf0"  # policy violation (1008)
+    with subprocess.Popen([*command, "--watch-revocation"], cwd=lab, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as watcher:
+        try:
+            assert select.select([watcher.stderr], [], [], 60)[0], "watcher readiness timeout"
+            assert watcher.stderr.readline(128) == b"READY Disable API access for the test device now.\n"
+            clients["Administrator"]("disable", action)
+            # Miniflare can take 10 seconds to forward a hibernatable socket's
+            # close. Access to D1 must already be denied during this interval.
+            denied(lab, port, "laptop")
+            assert edge_check(1) == {"inputs": True, "sync": False}
+            output, errors = watcher.communicate(timeout=40)
+            assert watcher.returncode == 0 and not errors
+            report = json.loads(output)
+            assert report["result"] == "pass"
+            assert report["checks"] == baseline | dict.fromkeys((
+                "revocation_close", "revoked_sync", "revoked_snapshot", "revoked_reconnect",
+            ), True)
+        finally:
+            if watcher.poll() is None:
+                watcher.kill()
+    print("PASS   live WebSocket closed with 1008, revoked conditional GETs and reconnect denied")
     assert any(e["action"] == "device.disable" for e in clients["Administrator"]()["audit"])
     print("PASS   signed request, Durable Object notification, revocation and audit")
 

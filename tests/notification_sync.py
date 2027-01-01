@@ -61,6 +61,7 @@ class Service(ThreadingHTTPServer):
         self.subscriptions = 0
         self.unchanged = 0
         self.denied = False
+        self.denied_paths = []
         super().__init__(("127.0.0.1", 0), Handler)
 
     def config(self, root, mode):
@@ -111,6 +112,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         service = self.server
         if service.denied:
+            service.denied_paths.append(self.path)
             return self.respond(403)
         if self.path in ("/v1/sync", "/v1/snapshot"):
             previous = self.headers.get("If-None-Match")

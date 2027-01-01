@@ -40,7 +40,11 @@ LinuxでPython 3.12以降と[ネットワーク名前空間の試験環境](auto
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/notification_vpn.py target/debug/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/notification_vpn.py target/debug/nagiori --drop-websocket
 ```
+
+1回目は即時通知を使う。2回目は接続中の WebSocket を切断し、以降の接続を拒否する。新しい設定を配布する前に、通知が途切れたまま条件付き取得の 304 と TCP 接続の成功を確認し、以降は HTTPS のポーリングだけで変更を反映する。
 
 3台のうち1台だけが管理API経由で同期する。新世代でTCP 22番の許可を取り消し、443番は利用できること、APIの403で該当端末だけが停止し、TUNと経路が元に戻ることを確認する。
 

@@ -66,7 +66,11 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/traversal.py target/release/nagiori
 ```
 
-The lab verifies two kernel SNAT mappings in both directions, signs `direct-only` and starts an observer without a relay. It exercises ten cases.
+By default, the lab applies one kernel SNAT translation to each endpoint. Append `--double-nat` to the Python command to add a second translation in a separate router namespace for each node. Each hop changes both address and UDP port. For example, `laptop` uses `192.0.2.3:51102` → `100.64.3.2:52102` → `198.51.100.3:54102`. Only the outer TEST-NET address is used as the external candidate. The shared address from [RFC 6598](https://www.rfc-editor.org/rfc/rfc6598) stays inside the lab. The LAN consent cases retain a separate local path.
+
+The lab checks translations at each hop using separate receivers and verifies that replies reach the original UDP socket. The preflight uses a different destination port from discovery and the peer tests. The simulated mappings stay fixed across destinations and each node has a distinct outer address. These tests do not cover shared public IPs, destination-dependent mappings or real carrier networks.
+
+Both topologies sign `direct-only` and start an observer without a relay. They exercise ten cases.
 
 | Scenario | Pass condition |
 |---|---|

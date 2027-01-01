@@ -2,7 +2,7 @@
 """T14 IPv4 traversal between two isolated, kernel-translated UDP sockets.
 
     unshare --user --map-current-user --keep-caps --net -- \
-        python3 -B tests/traversal.py target/release/nagiori
+        python3 -B tests/traversal.py target/release/nagiori [--double-nat]
 
 Requires the Linux NAT lab prerequisites including iptables length and u32.
 No relay, TUN, external network, or application connection is used.
@@ -19,13 +19,8 @@ import tempfile
 import time
 
 from nat import (PAIR, RELAY as OBSERVER, RELAY_ADDR as OBSERVER_ADDR, external, firewall,
-                 network, verify_mapping)
-from netns import NODES, SET_PRIV, auto_payload, routes, stop, switch
-
-
-def signed(name):
-    index, port = NODES[name]
-    return f"192.0.2.{index}", port
+                 network, signed)
+from netns import SET_PRIV, auto_payload, routes, stop, switch
 
 
 def endpoint(address):
@@ -229,15 +224,14 @@ def trial(binary, lab, ns, labels, case):
         print(f"PASS   {case}  laptop={counts['laptop']}  server={counts['server']}", flush=True)
 
 
-def run(binary):
+def run(binary, double_nat=False):
     if os.geteuid() == 0:
         raise RuntimeError("use unshare as an ordinary user with --map-current-user")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         os.environ["XTABLES_LOCKFILE"] = str(Path(tmp) / "xtables.lock")
-        # Reuse only the lab topology. The fourth namespace runs a UDP
+        # Reuse only the lab topology. The fourth endpoint runs a UDP
         # observer and has no credentials or service for data forwarding.
-        clients, fourth = network(stack, False)
-        verify_mapping(clients, fourth)
+        clients, fourth = network(stack, False, double_nat=double_nat)
         ns = {"laptop": clients["laptop"], "server": clients["server"], "observer": fourth}
         initial = {}
         for name, fd in ns.items():
@@ -263,4 +257,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("nagiori", type=Path, nargs="?", default=Path("target/release/nagiori"))
-    run(parser.parse_args().nagiori.resolve(strict=True))
+    parser.add_argument("--double-nat", action="store_true", help="add a port-translating carrier hop")
+    args = parser.parse_args()
+    run(args.nagiori.resolve(strict=True), args.double_nat)

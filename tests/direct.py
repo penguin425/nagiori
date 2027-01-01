@@ -2,7 +2,7 @@
 """T15 on isolated Linux SNAT links, with no relay and a temporary observer.
 
     unshare --user --map-current-user --keep-caps --net -- \
-        python3 -B tests/direct.py target/release/nagiori [--loss] [--negative]
+        python3 -B tests/direct.py target/release/nagiori [--loss] [--negative] [--double-nat]
 
 Requires the NAT and TUN lab prerequisites, iptables length and u32, and
 optionally limit for the single dropped key-exchange datagram.
@@ -17,11 +17,11 @@ import subprocess
 import tempfile
 import time
 
-from nat import PAIR, external, firewall, network, udp_sizes, verify_mapping, verify_traffic
+from nat import PAIR, external, firewall, network, signed, udp_sizes, verify_traffic
 from netns import (NODES, REKEY_SECONDS, SET_PRIV, auto_payload, check_engines,
                    check_restored, exchange, issue_snapshot, listen, report_failures,
                    routes, status, stop, switch, tunnel)
-from traversal import OBSERVER, OBSERVER_ADDR, observer, packet_counts, signed
+from traversal import OBSERVER, OBSERVER_ADDR, observer, packet_counts
 
 
 KEY_FRAME = ("-m", "u32", "--u32", "28=0x4e474b31")  # NGK1
@@ -215,13 +215,12 @@ def negative_trials(binary, lab, ns, fourth, initial):
         print(f"PASS   {case} prevented activation at both ends", flush=True)
 
 
-def run(binary, loss, negative):
+def run(binary, loss, negative, double_nat=False):
     if os.geteuid() == 0:
         raise RuntimeError("use unshare as an ordinary user with --map-current-user")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         os.environ["XTABLES_LOCKFILE"] = str(Path(tmp) / "xtables.lock")
-        clients, fourth = network(stack, False)
-        verify_mapping(clients, fourth)
+        clients, fourth = network(stack, False, double_nat=double_nat)
         ns = {name: clients[name] for name, _ in PAIR}
         initial = {}
         for name, fd in ns.items():
@@ -265,5 +264,6 @@ if __name__ == "__main__":
     parser.add_argument("--loss", action="store_true", help="drop the first direct key frame")
     parser.add_argument("--negative", action="store_true",
                         help="also check diagnostic-only consent and one-way proof loss")
+    parser.add_argument("--double-nat", action="store_true", help="add a port-translating carrier hop")
     args = parser.parse_args()
-    run(args.nagiori.resolve(strict=True), args.loss, args.negative)
+    run(args.nagiori.resolve(strict=True), args.loss, args.negative, args.double_nat)

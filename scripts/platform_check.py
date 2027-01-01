@@ -226,17 +226,8 @@ def clear(plan, state, device):
                 for ip in targets) for r in state.routes))
 
 
-def observe(plan, scenario, report):
-    before = capture()
+def active_checks(plan, before, active, report):
     auto = sys.platform == "darwin" and plan.name == "utunN"
-    report["baseline_clear"] = clear(plan, before, plan.name)
-    if not report["baseline_clear"]:
-        return "fail"
-    if scenario == "preflight":
-        return "ready"
-    print("Start the VPN separately. Once connected, type active and press Enter.", file=sys.stderr)
-    require(input() == "active")
-    active = capture()
     assigned = [dev for dev, addr in active.addresses.elements() if addr == plan.own]
     device = assigned[0] if auto and len(assigned) == 1 else plan.name
     report["interface"] = (assigned == [device] and device not in before.links
@@ -246,15 +237,31 @@ def observe(plan, scenario, report):
     report["peer_routes"] = (Counter(r.prefix for r in observed) == Counter(plan.peers)
                              and all(r.device == device and r.direct for r in observed))
     report["defaults_during"] = defaults(before) == defaults(active)
-    print("After the planned shutdown in the lab, type stopped and press Enter.", file=sys.stderr)
-    require(input() == "stopped")
-    after = capture()
+    return device
+
+
+def restored_checks(plan, device, before, after, report):
     report["overlay_clear"] = clear(plan, after, device)
     report["defaults_after"] = defaults(before) == defaults(after)
     report["restored"] = before == after
     if not all(v for k, v in report.items() if k != "restored"):
         return "fail"
     return "pass" if report["restored"] else "inconclusive"
+
+
+def observe(plan, scenario, report):
+    before = capture()
+    report["baseline_clear"] = clear(plan, before, plan.name)
+    if not report["baseline_clear"]:
+        return "fail"
+    if scenario == "preflight":
+        return "ready"
+    print("Start the VPN separately. Once connected, type active and press Enter.", file=sys.stderr)
+    require(input() == "active")
+    device = active_checks(plan, before, capture(), report)
+    print("After the planned shutdown in the lab, type stopped and press Enter.", file=sys.stderr)
+    require(input() == "stopped")
+    return restored_checks(plan, device, before, capture(), report)
 
 
 def emit(scenario, result, checks, **details):

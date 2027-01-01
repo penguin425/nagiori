@@ -15,9 +15,9 @@ HERE = Path(__file__).resolve().parent
 ISOLATE = ("unshare", "--user", "--map-current-user", "--keep-caps", "--net", "--")
 
 
-def check_namespace(loss):
+def check_namespace(loss, double_nat):
     """Probe kernel features inside a disposable namespace before starting either lab."""
-    from nat import firewall
+    from nat import carrier_namespace, firewall
     from netns import SET_PRIV, ip, private_net, switch, tunnel
 
     with ExitStack() as stack:
@@ -32,6 +32,8 @@ def check_namespace(loss):
                  "-m", "u32", "--u32", "28=0x4e475031", *limit, "-j", "RETURN")
         with tunnel(3):
             subprocess.run([*SET_PRIV, sys.executable, "-B", "-c", "pass"], check=True, timeout=5)
+        if double_nat:
+            carrier_namespace(stack)
 
 
 def isolated(command, timeout):
@@ -71,6 +73,7 @@ def main(argv=None):
     parser.add_argument("nagiori", type=Path)
     parser.add_argument("--loss", action="store_true")
     parser.add_argument("--negative", action="store_true")
+    parser.add_argument("--double-nat", action="store_true")
     checks = {"T14": "not_run", "T15": "not_run"}
     record = {"scope": "linux_isolated_snat", "checks": checks}
 
@@ -85,20 +88,22 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except ValueError:
         return finish(2, "invalid_arguments")
-    record.update(loss=args.loss, negative=args.negative)
+    record.update(loss=args.loss, negative=args.negative, double_nat=args.double_nat)
     try:
         binary = args.nagiori.resolve()
         problem = prerequisites(binary)
         if problem:
             return finish(2, problem)
-        probe = f"from nat_acceptance import check_namespace; check_namespace({args.loss})"
+        probe = f"from nat_acceptance import check_namespace; check_namespace({args.loss}, {args.double_nat})"
         if not isolated(["-c", probe], 30):
             return finish(2, "namespace_preflight")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return finish(2, "namespace_preflight")
 
     flags = [flag for flag, enabled in (("--loss", args.loss), ("--negative", args.negative)) if enabled]
-    for name, command in (("T14", ["traversal.py", binary]), ("T15", ["direct.py", binary, *flags])):
+    topology = ["--double-nat"] if args.double_nat else []
+    for name, command in (("T14", ["traversal.py", binary, *topology]),
+                          ("T15", ["direct.py", binary, *flags, *topology])):
         try:
             passed = isolated(command, 180)
         except (OSError, subprocess.SubprocessError):

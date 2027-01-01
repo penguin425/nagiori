@@ -4,6 +4,18 @@
 
 Use [platform_check.py](../scripts/platform_check.py) with Python 3.11+ in a disposable lab. It reads a plan and local OS network tables. It never starts or stops a VPN, changes routes, probes hosts or reads signing keys. Run the observer in a separate terminal on the same computer, in the same network namespace. Keep it running through the entire exercise. On Linux use the [isolated TUN launcher](../crates/net/README.md). On Windows or macOS follow the [desktop guide](desktop.md) for the engine.
 
+## Automated live desktop rehearsal
+
+The [Desktop tunnel lab](https://github.com/penguin425/nagiori/actions/workflows/desktop-lab.yml) runs separately from release builds. **Use only disposable VMs.** It starts a real engine, adds two host routes and creates an adapter. On Windows the signed driver may remain installed until the VM is discarded. The harness refuses to start on Linux or without explicit `--disposable-vm` and administrator privileges.
+
+Maintainers can dispatch the workflow on trusted `main` after merge. A push touching the workflow or its harness on a trusted `lab/desktop/**` branch in the original repository also runs it. It does not run on pull request events. Review any lab branch before pushing. The harness runs with elevated privileges. Only the download and provenance step receives a read-only GitHub token. Use new hosted VMs for every job.
+
+The workflow verifies the published rc.2 archives against their fixed tag and full commit with [the release verifier](release-verification.md). It checks the Windows dependency against the package checksum in `Cargo.lock`, the x64 DLL digest and the WireGuard LLC signature. Wintun stays outside the distributed archives. To test a later release, update and review both pins in the workflow.
+
+[desktop_lifecycle.py](../tests/desktop_lifecycle.py) uses fresh demo state per run and accepts only the three expected loopback endpoints. The admin engine binds TCP and UDP on loopback. The other two nodes stay offline. The lab checks the exact plan and a clear baseline, observes the active interface, MTU, host routes and defaults, then stops only its own process. Normal mode uses SIGTERM on macOS and a targeted Ctrl+Break on Windows. Forced mode kills the child directly. The observer allows up to 45 seconds for asynchronous adapter removal and never deletes routes itself.
+
+Require exit 0, `scenario=desktop_lifecycle`, `result=pass` and all twelve checks true for each mode. Timeout, premature exit or a cleanup warning cannot establish a pass. Save the redacted JSON and workflow URL for each OS. These runs cover tunnel setup and teardown, with no peer traffic. Use separate hosts for end-to-end traffic.
+
 ## Check a native build without opening a tunnel
 
 Run [platform_preflight.py](../tests/platform_preflight.py) from the repository or extracted archive with a trusted native binary. Use Python 3.13 as in CI. No elevation, Wintun DLL or TUN launcher is required. The test creates disposable keys in a private temporary directory, runs `demo --pq auto` and three `up --dry-run` commands, then removes the directory. Keep the temporary location private if interrupted.

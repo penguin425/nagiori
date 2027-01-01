@@ -2,7 +2,7 @@
 
 **English** · [日本語](sync.ja.md)
 
-**Version scope.** Use the Worker and clients from the same source revision. The rc.2 checks use the rc.1 API and schema. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+**Version scope.** Use the Worker and clients from the same source revision. The rc.2 and rc.3 checks use the rc.1 API and schema. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
 
 For a quiet test deployment, run the [read-only control API checks](edge-check.md) with an enrolled certificate, an unregistered certificate and a snapshot already verified by the Rust client. You can rehearse the checks locally with `make dev-test`.
 
@@ -42,7 +42,11 @@ On Linux with Python 3.12 or later and the [network namespace test prerequisites
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/notification_vpn.py target/debug/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/notification_vpn.py target/debug/nagiori --drop-websocket
 ```
+
+The first run uses live notifications. The second drops the established WebSocket and refuses subsequent upgrades. A conditional 304 and a successful TCP connection must occur during the outage before any new policy is published. The test then relies on HTTPS polling alone.
 
 Only one of the three nodes syncs through the control API. The test publishes a new generation that revokes TCP port 22 and checks that port 443 still works. It then checks that an HTTP 403 stops only the syncing node, removes its TUN interface and restores its routes.
 

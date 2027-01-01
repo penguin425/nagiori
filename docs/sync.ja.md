@@ -2,7 +2,7 @@
 
 [English](sync.md) · **日本語**
 
-**対象の版**　Worker とクライアントには同じリビジョンのソースを使う。rc.2 の試験で使う API とスキーマは rc.1 と共通。v0.4.1 の管理サービスから移行する場合は、D1 のスキーマ更新と署名済み設定の再配布が必要になる。既存環境では切り替え前に[更新と復旧](#更新と復旧)を確認する。
+**対象の版**　Worker とクライアントには同じリビジョンのソースを使う。rc.2、rc.3 の試験で使う API とスキーマは rc.1 と共通。v0.4.1 の管理サービスから移行する場合は、D1 のスキーマ更新と署名済み設定の再配布が必要になる。既存環境では切り替え前に[更新と復旧](#更新と復旧)を確認する。
 
 更新や接続要求のない試験環境で、登録済みと未登録の証明書、Rust クライアントで検証済みの設定を使って[管理 API の読み取り試験](edge-check.ja.md)を行える。ローカルでは `make dev-test` で試せる。
 
@@ -40,7 +40,11 @@ LinuxでPython 3.12以降と[ネットワーク名前空間の試験環境](auto
 ```bash
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/notification_vpn.py target/debug/nagiori
+unshare --user --map-current-user --keep-caps --net -- \
+  python3 -B tests/notification_vpn.py target/debug/nagiori --drop-websocket
 ```
+
+1回目は即時通知を使う。2回目は接続中の WebSocket を切断し、以降の接続を拒否する。新しい設定を配布する前に、通知が途切れたまま条件付き取得の 304 と TCP 接続の成功を確認し、以降は HTTPS のポーリングだけで変更を反映する。
 
 3台のうち1台だけが管理API経由で同期する。新世代でTCP 22番の許可を取り消し、443番は利用できること、APIの403で該当端末だけが停止し、TUNと経路が元に戻ることを確認する。
 

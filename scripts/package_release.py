@@ -30,7 +30,8 @@ REQUIRED = {
     "docs/nagiori-design.ja.md", "docs/nagiori-design.ja.pdf", "docs/console.ja.png",
     "crates/policy/examples/network.json", "scripts/package_release.py",
     "scripts/path_metrics.py", "scripts/verify_release.py", "scripts/platform_check.py",
-    "scripts/edge_check.py", "tests/nat_acceptance.py", "tests/platform_preflight.py", BORINGTUN,
+    "scripts/edge_check.py", "tests/nat_acceptance.py", "tests/platform_preflight.py",
+    "tests/desktop_lifecycle.py", BORINGTUN,
 }
 SOURCE_TYPES = {
     "src": {".rs", ".ps1"},

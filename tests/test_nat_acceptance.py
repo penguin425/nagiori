@@ -6,12 +6,13 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
     import nat_acceptance as lab
     if sys.platform == "linux":
         import direct
+        import nat
         import traversal
 
 
@@ -22,7 +23,7 @@ class Acceptance(unittest.TestCase):
             code = lab.main(list(args))
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(len(out.getvalue().splitlines()), 1)
-        for private in ("secret", "192.0.", "observer-key", str(Path.cwd())):
+        for private in ("secret", "192.0.", "100.64.", "198.51.", "observer-key", str(Path.cwd())):
             self.assertNotIn(private, out.getvalue())
         record = json.loads(out.getvalue())
         self.assertEqual(code, {"pass": 0, "fail": 1, "unavailable": 2}[record["result"]])
@@ -54,8 +55,18 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(record["result"], "unavailable")
                 self.assertEqual(launch.call_count, 1)
 
-    def test_fresh_isolation_for_each_stage_and_only_direct_gets_flags(self):
-        for flags in ([], ["--loss"], ["--negative"], ["--loss", "--negative"]):
+    def test_double_nat_never_falls_back_to_a_single_hop(self):
+        with patch.object(lab, "prerequisites", return_value=None), \
+                patch.object(lab, "isolated", side_effect=[False]) as launch:
+            record = self.execute("secret", "--double-nat")
+        self.assertTrue(record["double_nat"])
+        self.assertEqual(record["checks"], {"T14": "not_run", "T15": "not_run"})
+        self.assertEqual(record["reason"], "namespace_preflight")
+        self.assertIn("check_namespace(False, True)", launch.call_args.args[0][1])
+
+    def test_fresh_isolation_for_each_stage_and_only_direct_gets_impairments(self):
+        for flags in ([], ["--loss"], ["--negative"], ["--loss", "--negative"],
+                      ["--double-nat"], ["--loss", "--negative", "--double-nat"]):
             child = subprocess.CompletedProcess([], 0, b"192.0.2.1", b"observer-key secret")
             with patch.object(lab, "prerequisites", return_value=None), \
                     patch.object(subprocess, "run", return_value=child) as run:
@@ -63,6 +74,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(record["checks"], {"T14": "pass", "T15": "pass"})
             self.assertEqual(record["loss"], "--loss" in flags)
             self.assertEqual(record["negative"], "--negative" in flags)
+            self.assertEqual(record["double_nat"], "--double-nat" in flags)
             prefix = ["unshare", "--user", "--map-current-user", "--keep-caps", "--net", "--",
                       sys.executable, "-B"]
             self.assertEqual(len(run.call_args_list), 3)
@@ -73,7 +85,8 @@ class Acceptance(unittest.TestCase):
                 self.assertGreater(call.kwargs["timeout"], 0)
                 self.assertFalse(Path(call.kwargs["env"]["TMPDIR"]).exists())
             binary = Path("secret").resolve()
-            self.assertEqual(run.call_args_list[1].args[0], [*prefix, "traversal.py", binary])
+            topology = ["--double-nat"] if "--double-nat" in flags else []
+            self.assertEqual(run.call_args_list[1].args[0], [*prefix, "traversal.py", binary, *topology])
             self.assertEqual(run.call_args_list[2].args[0], [*prefix, "direct.py", binary, *flags])
 
     def test_post_preflight_errors_are_failures_and_labs_are_independent(self):
@@ -87,6 +100,64 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(record["result"], "fail")
                 self.assertEqual(record["checks"][name], "fail")
                 self.assertCountEqual(record["checks"].values(), ["pass", "fail"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux lab imports")
+class Carrier(unittest.TestCase):
+    def test_only_exact_lab_bindings_can_emit_a_probe(self):
+        name = "laptop"
+        self.assertEqual(nat.signed(name), ("192.0.2.3", 51102))
+        for source, target in [(("0.0.0.0", 51102), ("192.0.2.1", 52199)),
+                               (nat.signed(name), ("0.0.0.0", 52199)),
+                               (nat.signed(name), ("192.0.2.1", 52200))]:
+            with self.subTest(source=source, target=target), patch.object(nat, "switch"), \
+                    patch.object(nat.socket, "socket") as sockets:
+                recv, send = MagicMock(), MagicMock()
+                sockets.side_effect = [recv, send]
+                recv.__enter__.return_value = recv
+                send.__enter__.return_value = send
+                send.getsockname.return_value = source
+                recv.getsockname.return_value = target
+                with self.assertRaises(RuntimeError):
+                    nat.verify_mapping(name, 1, 2, carrier=False)
+                send.sendto.assert_not_called()
+                recv.sendto.assert_not_called()
+
+    def test_forwarding_requires_a_fresh_verified_namespace(self):
+        with patch.object(nat, "private_net", return_value=9) as fresh, \
+                patch.object(nat, "switch", side_effect=RuntimeError) as switch, \
+                patch.object(nat.Path, "write_text") as write, self.assertRaises(RuntimeError):
+            nat.carrier_namespace(None)
+        fresh.assert_called_once_with(None)
+        switch.assert_called_once_with(9)
+        write.assert_not_called()
+
+    def test_each_hop_requires_exact_address_port_and_return_packet(self):
+        name = "laptop"
+        first, second = nat.shared(name), nat.external(name)
+        self.assertEqual(first, ("100.64.3.2", 52102))
+        self.assertEqual(second, ("198.51.100.3", 54102))
+        for carrier, hop, target in ((True, first, "100.64.3.1"), (False, second, "192.0.2.1")):
+            endpoint = (target, 52199)
+            send, recv = MagicMock(), MagicMock()
+            send.__enter__.return_value = send
+            recv.__enter__.return_value = recv
+            recv.getsockname.return_value = endpoint
+            send.getsockname.return_value = nat.signed(name)
+            for observed, echoed in ((hop, endpoint), (nat.signed(name), endpoint),
+                                     ((hop[0], 1), endpoint), (hop, (target, 1))):
+                recv.recvfrom.return_value = (b"packet", observed)
+                send.recvfrom.return_value = (b"packet", echoed)
+                with patch.object(nat.socket, "socket", side_effect=[recv, send]), \
+                        patch.object(nat, "switch"), patch.object(nat.os, "urandom", return_value=b"packet"), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if observed == hop and echoed == endpoint:
+                        nat.verify_mapping(name, 1, 2, carrier=carrier)
+                        recv.bind.assert_called_once_with(endpoint)
+                        send.bind.assert_called_once_with(nat.signed(name))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            nat.verify_mapping(name, 1, 2, carrier=carrier)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux lab imports")

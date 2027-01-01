@@ -54,7 +54,10 @@ Use the [Linux NAT lab prerequisites](relay.md) including Python 3.12+, TUN, unp
 ```sh
 cargo build --release --locked --features vendored-openssl
 python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative > nat-results.json
+python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative --double-nat > double-nat-results.json
 ```
+
+The `--double-nat` run repeats both suites with [an additional carrier NAT hop](traversal.md#t14-verification) per endpoint. Confirm `double_nat` is `false` for the single-hop report and `true` for the two-hop report. Both must separately report `pass` for each suite. The second topology needs permission to enable IPv4 forwarding **inside a newly created network namespace**. Leave host forwarding unchanged.
 
 Save the exit status and the single JSON record together with the tested revision. The record includes the scope, individual T14 and T15 outcomes and requested options. Raw child logs, addresses, IDs, keys and paths stay out of the record. Exit `0` means both suites passed, `1` means at least one suite failed or timed out and `2` means the prerequisites or arguments prevented a run. Treat `not_run` as unverified. Do not retry as root.
 
@@ -65,7 +68,7 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/direct.py target/release/nagiori --loss --negative
 ```
 
-The isolated test verifies both kernel SNAT mappings in both directions before starting the temporary observer. No relay is started. Every key installation must report `path=direct-udp`. Firewall counters enforce the G08 discovery budgets and separately count the dropped key frames.
+Add `--double-nat` to the detailed command for the second topology. The isolated test verifies the UDP address and port at each hop and checks return delivery before starting the temporary observer. No relay is started. Every key installation must report `path=direct-udp`. Firewall counters enforce the G08 discovery budgets and separately count the dropped key frames.
 
 | Scenario | Pass condition |
 |---|---|

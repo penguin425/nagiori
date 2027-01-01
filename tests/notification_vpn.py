@@ -47,8 +47,10 @@ def start_admin(stack, binary, lab, active, config):
     return process
 
 
-def exercise(binary, lab, ns, initial, service):
+def exercise(binary, lab, ns, initial, service, drop_websocket):
     config = service.config(lab.parent, "websocket")
+    if drop_websocket:
+        config.write_text(json.dumps(dict(json.loads(config.read_bytes()), interval_seconds=5)))
     active = lab / "admin-synced.json"
 
     def publish():
@@ -82,23 +84,36 @@ def exercise(binary, lab, ns, initial, service):
         ssh = netns.listen(stack, ns, "server", 22)
         web = netns.listen(stack, ns, "server", 443)
         netns.exchange(ns, engines, "admin", ssh, True)
+        if drop_websocket:
+            subscriptions = service.subscriptions
+            service.upgrades_blocked = True
+            service.events.put(False)
+            wait_for("blocked WebSocket reconnect", lambda: service.upgrade_denials > 0, timeout=10)
+            baseline = service.unchanged
+            wait_for("conditional sync while disconnected", lambda: service.unchanged > baseline, timeout=9)
+            netns.exchange(ns, engines, "admin", ssh, True)
+            print("PASS   VPN remained active through WebSocket loss and HTTPS 304", flush=True)
         draft = json.loads((lab / "network.json").read_bytes())
         rules = draft["policy"]["rules"]
         draft["policy"]["rules"] = [rule for rule in rules if rule["id"] != "ssh-admin"]
         netns.issue_snapshot(binary, lab, draft, 2, 86400, profile="auto")
         publish()
-        service.events.put(True)
+        if not drop_websocket:
+            service.events.put(True)
         check_active(2)
         if ("/v1/snapshot", first_etag) not in service.fetches:
             raise RuntimeError("admin skipped the conditional snapshot fetch")
         netns.exchange(ns, engines, "admin", ssh, False)
         netns.exchange(ns, engines, "admin", web, True)
+        if drop_websocket and service.subscriptions != subscriptions:
+            raise RuntimeError("unexpected WebSocket recovery during the polling test")
         print("PASS   signed update revoked TCP 22 and preserved TCP 443", flush=True)
 
         service.denied = True
-        service.events.put(True)
-        code = engines["admin"].wait(timeout=7)
-        if code != 1 or "401/403" not in (lab / "admin.log").read_text():
+        if not drop_websocket:
+            service.events.put(True)
+        code = engines["admin"].wait(timeout=9)
+        if code != 1 or "/v1/sync" not in service.denied_paths or "401/403" not in (lab / "admin.log").read_text():
             raise RuntimeError("expected the live engine to stop on HTTP 403")
         # Check before the cleanup stack terminates either peer.
         netns.check_engines({name: engine for name, engine in engines.items() if name != "admin"})
@@ -110,6 +125,8 @@ def exercise(binary, lab, ns, initial, service):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
+    parser.add_argument("--drop-websocket", action="store_true",
+                        help="disconnect after startup and require HTTPS polling to enforce changes")
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run unshare as a normal user with --map-current-user")
@@ -125,7 +142,7 @@ def main():
                        check=True, timeout=20)
         netns.switch(ns["admin"])
         with control_service(Path(tmp)) as service, netns.report_failures(lab):
-            exercise(args.binary, lab, ns, initial, service)
+            exercise(args.binary, lab, ns, initial, service, args.drop_websocket)
 
 
 if __name__ == "__main__":

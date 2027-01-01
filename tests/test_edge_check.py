@@ -1,4 +1,5 @@
 """Offline tests of the edge checker. tests/dev.py exercises real loopback mTLS."""
+from contextlib import redirect_stderr
 import io
 import json
 import os
@@ -11,8 +12,13 @@ from unittest.mock import Mock, patch
 from scripts import edge_check as edge
 
 
-REFERENCE = b'{"manifest":{"version":3,"network":"private-snapshot"},"lease":{"version":3}}\n'
+REFERENCE = b'{"manifest":{"version":3,"network":"private-snapshot"},"lease":{"version":3,"expires":4102444800}}\n'
 INDEX = json.dumps({"snapshot_etag": edge.etag(REFERENCE), "requests": []}).encode()
+UPGRADE = ("Upgrade: websocket\r\nConnection: Upgrade\r\n"
+           "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+PONG = b"\x8a\x10the sample nonce"
+CLOSE = b"\x88\x02\x03\xf0"
+READY = "READY Disable API access for the test device now.\n"
 
 
 def response(code, body=b"", tag=None, extra=""):
@@ -60,7 +66,12 @@ class EdgeCheck(unittest.TestCase):
         self.connection = self.http.return_value
 
     def execute(self, responses, stage=None, *flags):
-        self.connection.getresponse.side_effect = responses
+        # Close even the unused responses after an early negative verdict.
+        replies = list(responses)
+        for reply in replies:
+            if isinstance(reply, edge.http.client.HTTPResponse):
+                self.addCleanup(reply.close)
+        self.connection.getresponse.side_effect = replies
         result = edge.run(self.args + list(flags))
         output = json.dumps(result)
         for marker in ("private", "laptop", "spare", "reference.json", edge.etag(REFERENCE)[1:-1]):
@@ -136,13 +147,69 @@ class EdgeCheck(unittest.TestCase):
 
     @patch.object(os, "urandom", return_value=b"the sample nonce")
     def test_upgrade_requires_rfc6455_accept_and_denial(self, _):
-        headers = ("Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                   "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+        headers = UPGRADE
         for fields, denied, stage in ((headers, 403, None), (headers, 101, "websocket_denied"),
                                       (headers.replace("s3pP", "bad!"), 403, "websocket"),
                                       (headers + "Sec-WebSocket-Protocol: chat\r\n", 403, "websocket")):
             self.execute([*exchanges(), response(101, extra=fields), response(denied)],
                          stage, "--websocket")
+
+    def watch(self, frames, stage=None, ready=True, bad=None):
+        replies = [*exchanges(), response(101, frames, extra=UPGRADE), response(403),
+                   response(403), response(403), response(403)]
+        if bad is not None:
+            replies[bad[0]] = bad[1]
+        with patch.object(os, "urandom", side_effect=lambda size: b"the sample nonce"[:size]), \
+                redirect_stderr(io.StringIO()) as console:
+            checks = self.execute(replies, stage, "--watch-revocation")
+        self.assertEqual(console.getvalue(), READY if ready else "")
+        return checks
+
+    def test_live_revocation_requires_policy_close_and_three_fresh_denials(self):
+        checks = self.watch(PONG + b"\x88\x09\x03\xf0private")
+        self.assertEqual(list(checks)[-4:], ["revocation_close", "revoked_sync",
+                                            "revoked_snapshot", "revoked_reconnect"])
+        self.assertTrue(all(checks.values()))
+        self.assertEqual(self.http.call_count, 13)
+        calls = self.connection.request.call_args_list
+        self.assertTrue(all(c.args[0] == "GET" for c in calls))
+        self.assertEqual(calls[10:13], [calls[2], calls[5], calls[8]])
+        allowed = self.http.call_args_list[0].kwargs["context"]
+        self.assertIsNot(self.http.call_args_list[9].kwargs["context"], allowed)
+        for connect in self.http.call_args_list[-3:]:
+            self.assertIs(connect.kwargs["context"], allowed)
+        writes = self.connection.sock.sendall.call_args_list
+        self.assertEqual(len(writes), 2)
+        for sent, opcode, payload in zip(writes, (0x89, 0x88), (PONG[2:], CLOSE[2:])):
+            frame, = sent.args
+            self.assertEqual(frame[:2], bytes((opcode, len(payload) | 0x80)))
+            self.assertEqual(bytes(b ^ frame[2 + i % 4] for i, b in enumerate(frame[6:])), payload)
+
+    def test_watch_does_not_signal_before_liveness_and_lease_checks(self):
+        for frames in (CLOSE, PONG[:-1] + b"!", PONG[:6], b"\x81\x04sync"):
+            self.watch(frames, "revocation_close", ready=False)
+        with patch.object(edge.time, "time", return_value=4102444800 - 120):
+            self.watch(PONG + CLOSE, "revocation_close", ready=False)
+
+    def test_watch_rejects_unexpected_frames_or_lost_transport(self):
+        for frame in (b"", CLOSE[:3], b"\x88\x02\x03\xe8", b"\x88\x01\x03",
+                      b"\x88\x03\x03\xf0\xff", b"\x88\x82", b"\x88\x7e", b"\x88\x7f",
+                      b"\x08\x02\x03\xf0", b"\xc8\x02\x03\xf0", b"\x81\x04sync" + CLOSE):
+            self.watch(PONG + frame, "revocation_close")
+
+    def test_watch_does_not_accept_a_close_alone(self):
+        for position, stage in ((10, "revoked_sync"), (11, "revoked_snapshot"), (12, "revoked_reconnect")):
+            for reply in (response(403, b"private"), response(403, tag=edge.etag(INDEX)),
+                          response(101 if position == 12 else 304), ssl.SSLError("private")):
+                self.watch(PONG + CLOSE, stage, bad=(position, reply))
+
+    def test_frame_deadline_does_not_reset_on_partial_reads(self):
+        stream, sock = Mock(), Mock()
+        stream.read1.side_effect = [b"\x88", b"\x02", CLOSE[2:]]
+        with patch.object(edge.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2, 4]):
+            with self.assertRaises(ValueError):
+                edge.receive_control(stream, sock, 0x88, 3)
+        self.assertEqual([c.args[0] for c in sock.settimeout.call_args_list], [3, 2, 1])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,19 @@
 
 [English](verification.md) · **日本語**
 
+## v0.5.0-rc.3 の公開前検証
+
+デスクトップ試験では**公開済み rc.2 の配布物**を使用した。以下の Linux 試験は rc.3 開発版のソースで実行した。いずれも受入条件の部分検証である。
+
+| 対象 | 確認したこと | 実環境での残作業 |
+|---|---|---|
+| T12・T13 · [API 利用停止](edge-check.ja.md) | `make dev-test` で WebSocket の Pong の一致を確認し、管理者が端末の API 利用を停止した。既存接続は 1008 で閉じ、条件付き同期・設定取得と WebSocket の再接続はすべて 403 になった。 | Cloudflare エッジの mTLS、認証局での証明書失効、外部 MFA。 |
+| T12・T13 · [VPN 起動中の同期](sync.ja.md) | 隔離した Linux の VPN 3 台で通知切断と WebSocket 再接続拒否の間も通信できた。ポーリングで署名済み制限を反映し、TCP 22 番を拒否しながら 443 番を維持した。HTTP 403 で同期対象だけが停止し、経路が元に戻った。 | 配備した Worker と実際のプロキシを経由する再試験。 |
+| T14・T15 · [二重 NAT](direct.ja.md) | 一重・二重 NAT の両方で損失・拒否試験に合格。二重 NAT では各段の UDP ポート変換と応答の到達を確認した。直結経路で 2 回鍵を更新し、鍵交換遮断中の失効と遮断解除後の復旧を確認した。 | 通信事業者網と家庭用ルーターの実回線、外部 IP 共有、宛先依存型 NAT。 |
+| T18 · [デスクトップのトンネル終了処理](platform-check.ja.md) | [GitHub ホスト上の試験 53091001243](https://github.com/penguin425/nagiori/actions/runs/53091001243) で rc.2 のタグとコミットを照合し、Windows Server 2025 の Wintun と macOS 15 の両 CPU 向け utun を起動した。各 OS の通常終了と強制終了で各 12 項目に合格した。 | 端末間通信、スリープと復帰、回線変更、物理端末での後始末。 |
+
+[rc.2 配布物](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.2)のビルド元は [5e93f2f](https://github.com/penguin425/nagiori/commit/5e93f2f8d583d12055f38f98b8f857c8dd49f91f095c0a7e74747c535e96bccc)。4 種類のアーカイブとチェックサム一覧で[オフラインの来歴検証](release-verification.ja.md)に合格した。GitHub の Linux ランナーでは名前空間の前提条件が満たせず、NAT 試験の結果は別の Linux ホストで取得した。
+
 ## v0.5.0-rc.2 の受入試験
 
 同一リビジョンのソースを使い、試験結果と一緒にコミット ID を記録する。対象は [T11〜T20](nagiori-design.ja.md#acceptance-tests) の一部。結果の欠落、判定不能、前提条件不足は合格の証跡に数えない。

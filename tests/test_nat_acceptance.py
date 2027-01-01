@@ -107,9 +107,6 @@ class Carrier(unittest.TestCase):
     def test_only_exact_lab_bindings_can_emit_a_probe(self):
         name = "laptop"
         self.assertEqual(nat.signed(name), ("192.0.2.3", 51102))
-        with patch.object(nat, "switch") as switch, self.assertRaises(RuntimeError):
-            nat.verify_mapping(name, 1, 2, "0.0.0.0", nat.external(name))
-        switch.assert_not_called()
         for source, target in [(("0.0.0.0", 51102), ("192.0.2.1", 52199)),
                                (nat.signed(name), ("0.0.0.0", 52199)),
                                (nat.signed(name), ("192.0.2.1", 52200))]:
@@ -122,7 +119,7 @@ class Carrier(unittest.TestCase):
                 send.getsockname.return_value = source
                 recv.getsockname.return_value = target
                 with self.assertRaises(RuntimeError):
-                    nat.verify_mapping(name, 1, 2, "192.0.2.1", nat.external(name))
+                    nat.verify_mapping(name, 1, 2, carrier=False)
                 send.sendto.assert_not_called()
                 recv.sendto.assert_not_called()
 
@@ -140,7 +137,7 @@ class Carrier(unittest.TestCase):
         first, second = nat.shared(name), nat.external(name)
         self.assertEqual(first, ("100.64.3.2", 52102))
         self.assertEqual(second, ("198.51.100.3", 54102))
-        for hop, target in ((first, "100.64.3.1"), (second, "192.0.2.1")):
+        for carrier, hop, target in ((True, first, "100.64.3.1"), (False, second, "192.0.2.1")):
             endpoint = (target, 52199)
             send, recv = MagicMock(), MagicMock()
             send.__enter__.return_value = send
@@ -155,11 +152,12 @@ class Carrier(unittest.TestCase):
                         patch.object(nat, "switch"), patch.object(nat.os, "urandom", return_value=b"packet"), \
                         contextlib.redirect_stdout(io.StringIO()):
                     if observed == hop and echoed == endpoint:
-                        nat.verify_mapping(name, 1, 2, target, hop)
+                        nat.verify_mapping(name, 1, 2, carrier=carrier)
+                        recv.bind.assert_called_once_with(endpoint)
                         send.bind.assert_called_once_with(nat.signed(name))
                     else:
                         with self.assertRaises(RuntimeError):
-                            nat.verify_mapping(name, 1, 2, target, hop)
+                            nat.verify_mapping(name, 1, 2, carrier=carrier)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux lab imports")

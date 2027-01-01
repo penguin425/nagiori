@@ -46,8 +46,8 @@ def signed(name):
     return str(UNDERLAY[index]), port
 
 
-def carrier_gateway(name):
-    return f"100.64.{NODES[name][0]}.1"
+def carrier_link(name):
+    return IPv4Network(f"100.64.{NODES[name][0]}.0/30")
 
 
 def external(name):
@@ -56,8 +56,7 @@ def external(name):
 
 
 def shared(name):
-    index, port = NODES[name]
-    return f"100.64.{index}.2", port + 1000
+    return str(carrier_link(name)[2]), NODES[name][1] + 1000
 
 
 def firewall(*args):
@@ -107,7 +106,7 @@ def carrier_namespace(stack):
 
 def add_carrier(stack, name, inside, outside):
     index, _ = NODES[name]
-    gateway = carrier_gateway(name)
+    gateway = str(carrier_link(name)[1])
     source, port = shared(name)
     address, mapped = external(name)
     router = carrier_namespace(stack)
@@ -126,7 +125,7 @@ def add_carrier(stack, name, inside, outside):
     firewall("-A", "INPUT", "-i", "wan", "-p", "udp", "--dport", str(mapped), "-j", "DROP")
     firewall("-t", "nat", "-A", "POSTROUTING", "-o", "wan", "-p", "udp",
              "-s", source, "--sport", str(port), "-j", "SNAT", "--to-source", f"{address}:{mapped}")
-    return router, gateway
+    return router
 
 
 def network(stack, discover, *, double_nat=False):
@@ -154,7 +153,7 @@ def network(stack, discover, *, double_nat=False):
         switch(ns[name])
         if double_nat:
             address, mapped = shared(name)
-            gateway = carriers[name][1]
+            gateway = str(carrier_link(name)[1])
             ip("addr", "add", f"{address}/30", "dev", "eth0")
             for dest in ("198.51.100.0/24", f"{RELAY[0]}/32"):
                 ip("route", "add", dest, "via", gateway, "dev", "eth0", "src", source)
@@ -188,19 +187,20 @@ def network(stack, discover, *, double_nat=False):
             firewall("-A", "OUTPUT", "-o", "eth0", "-p", "udp", "-d", target,
                      "--dport", str(dest), "-m", "length", "--length", "1000:1500",
                      *data, "-j", "ACCEPT")
-    for name, (router, gateway) in carriers.items():
-        verify_mapping(name, ns[name], router, gateway, shared(name))
+    for name, router in carriers.items():
+        verify_mapping(name, ns[name], router, carrier=True)
     for name, fd in ns.items():
-        verify_mapping(name, fd, relay, RELAY[0], external(name))
+        verify_mapping(name, fd, relay, carrier=False)
     return ns, relay
 
 
-def verify_mapping(name, client, receiver, address, expected):
+def verify_mapping(name, client, receiver, *, carrier):
     """Observe actual translations before starting nagiori. Use a separate receiver
     port so this preflight never establishes any of the direct peer mappings.
     """
-    if address not in (RELAY[0], carrier_gateway(name)):
-        raise RuntimeError("unexpected NAT observer address")
+    # Derive the observer and expected mapping together from the lab topology.
+    address = str(carrier_link(name)[1]) if carrier else RELAY[0]
+    expected = shared(name) if carrier else external(name)
     source = signed(name)
     target = (address, RELAY[1] - 1)
     switch(receiver)

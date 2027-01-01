@@ -49,15 +49,23 @@ bin/nagiori up --state server --snapshot snapshot.json --interface mesh0 \
 
 ## T15の検証
 
-[Linux NAT試験の前提条件](relay.ja.md)に加え、TUN、一般ユーザーによるネットワーク名前空間の作成、iptablesのlength、u32、limitを使える環境を用意する。ソースのルートで一般ユーザーとして実行する。
+[Linux NAT試験の前提条件](relay.ja.md)に加え、Python 3.12以上、TUN、一般ユーザーによるユーザー名前空間とネットワーク名前空間の作成、iptablesのlength、u32、limitを使える環境を用意する。ソースのルートで一般ユーザーとして実行すると、[T14](traversal.ja.md)とT15が別々の一時名前空間で動く。
 
 ```sh
 cargo build --release --locked --features vendored-openssl
+python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative > nat-results.json
+```
+
+試験したリビジョン、終了コード、1行のJSONを一緒に保存する。JSONには試験範囲、T14とT15それぞれの結果、指定したオプションが入る。子プロセスのログ、アドレス、端末ID、鍵、ファイルパスは出力しない。終了コード `0` は両試験合格、`1` は少なくとも一方が失敗または時間切れ、`2` は前提条件や引数の問題で実行できなかったことを示す。`not_run` は未検証とする。rootで再実行しない。
+
+既定では直結、2回の鍵更新、失効、復旧、世代変更を検証する。`--loss` で最初の鍵交換パケットの破棄、`--negative` で接続を拒否すべき2ケースを追加する。下表の全項目を確認するには両方を指定する。T15だけの詳細を調べる場合は次のコマンドを使い、未加工のログは非公開にする。
+
+```sh
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/direct.py target/release/nagiori --loss --negative
 ```
 
-隔離環境でカーネルのSNATを2系統使い、一時的な観測サーバーを起動する。中継は起動しない。同一試験の終了コードと以下の結果を保存する。運用ログを共有する際はアドレスと端末IDを伏せる。
+隔離環境でカーネルのSNATを2系統使い、それぞれの往復を確認した後に一時的な観測サーバーを起動する。中継は起動しない。鍵を設定するたびに `path=direct-udp` を確認する。ファイアウォールのカウンターでG08の探索回数上限を検査し、鍵交換パケットの破棄数も個別に計測する。
 
 | 試験 | 合格条件 |
 |---|---|

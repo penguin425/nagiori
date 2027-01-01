@@ -6,6 +6,8 @@ nagiori is a self-hosted mesh VPN built on WireGuard. With the v3 profile, nodes
 
 **[v0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)** adds single-use invitations, role-based management consoles and signed path policies. Try the [local demo](#try-the-management-consoles-locally) or read the [changelog](CHANGELOG.md).
 
+The **v0.5.0-rc.2 development branch** adds [acceptance checks](docs/verification.md) for the control API, D1 recovery, direct NAT paths and host routing. Use this checkout to run them. The demo commands below use the published rc.1 release.
+
 **For isolated testing only.** The key exchange and additional authentication used in v3 have not been independently audited. Keep production networks and sensitive data out of the test environment.
 
 [Downloads](https://github.com/penguin425/nagiori/releases) · [Verify a release](docs/release.md) · [Security reports](SECURITY.md) · [Design](docs/nagiori-design.md) · [PDF](docs/nagiori-design.pdf) · [Test results](docs/verification.md)

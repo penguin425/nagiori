@@ -1,12 +1,11 @@
-// Optional T17 rehearsal on Wrangler's actual local D1, with synthetic data.
-// Run from control/: node test/d1-recovery.js path/to/wrangler/bin/wrangler.js
+// T17 rehearsal on Wrangler's local D1 with synthetic data. Run npm run test:d1.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fixture, ownerPin, ownerPublic, signLease } from "./fixtures.js";
+import { fixture, joinFixture, ownerPin, ownerPublic, signLease } from "./fixtures.js";
 
 const hash = data => createHash("sha256").update(data).digest("hex");
 const root = resolve(import.meta.dirname, "..");
@@ -21,8 +20,15 @@ const invoke = (script, ...args) => execFileSync(process.execPath, [script, ...a
     WRANGLER_SEND_METRICS: "false", WRANGLER_LOG: "error" },
 });
 const control = (tool, ...args) => invoke(join(root, "tools", tool + ".js"), ...args);
+let store = "generated";
+// Local export always uses the state directory next to the Wrangler config.
+function freshStore(name) {
+  mkdirSync(file(name), { mode: 0o700 });
+  copyFileSync(file("generated/wrangler.toml"), file(name + "/wrangler.toml"));
+  store = name;
+}
 const local = (action, ...args) => invoke(wrangler, "d1", action, "DB_ALPHA",
-  "--local", "--config", file("generated/wrangler.toml"), ...args);
+  "--local", "--config", file(store + "/wrangler.toml"), ...args);
 const execute = name => local("execute", "--file", file(name));
 const recover = (action, copy, ...args) => control("recovery", action, copy, "owner.json", "check.json", ...args);
 
@@ -39,6 +45,8 @@ try {
   const lease = document.lease;
   const body = JSON.stringify(document, null, 2);
   const authority = hash(ownerPin);
+  const { submission: { application }, fingerprint } = joinFixture(document, hash("applicant"),
+    { invite: { origin: route.origin } });
   save("seed.sql", `INSERT INTO verified_snapshots VALUES('${authority}','lab',3,5,
     '${lease.manifest_hash}',${lease.issued},${lease.expires},'"${hash(body)}"','["admin","server"]',
     CAST(X'${Buffer.from(body).toString("hex")}' AS TEXT));
@@ -46,11 +54,33 @@ try {
     INSERT INTO clients VALUES('${hash("lost")}','node','admin',0);
     INSERT INTO management_audit VALUES(12,'alpha','lab','${authority}',unixepoch(),
       '${route.administrator}','administrator','device.disable','admin');
-    INSERT INTO admin_mfa VALUES(1);`);
+    INSERT INTO admin_mfa VALUES(1);
+    INSERT INTO enrollment_requests VALUES(
+      '${application.request_id}','lab','${authority}','${route.origin}','${application.invite.digest}',
+      '${application.certificate}','tablet',5,'${fingerprint}',
+      CAST(X'${Buffer.from(JSON.stringify(application)).toString("hex")}' AS TEXT),unixepoch(),'rejected',NULL);`);
   execute("seed.sql");
   local("export", "--output", file("initial.sql"));
   recover("record", "initial.sql");
-  recover("prepare", "initial.sql", "plan");
+  // Simulate two independent partial restores. Neither may produce an activation plan.
+  for (const [table, statement] of [
+    ["clients", `UPDATE clients SET active=1 WHERE fingerprint='${hash("lost")}'`],
+    ["enrollment_requests", "DELETE FROM enrollment_requests"],
+  ]) {
+    freshStore(table);
+    execute("initial.sql");
+    local("execute", "--command", statement);
+    local("export", "--output", file(table + ".sql"));
+    assert.throws(() => recover("prepare", table + ".sql", "blocked"), error =>
+      error.status === 1 && error.stderr.includes("Reconcile before reopening service " + table));
+    assert.equal(existsSync(file("blocked")), false);
+    console.log("PASS local D1 blocked stale restore of", table);
+  }
+
+  freshStore("restored");
+  execute("initial.sql");
+  local("export", "--output", file("restored.sql"));
+  recover("prepare", "restored.sql", "plan");
   execute("plan/apply.sql");
   local("export", "--output", file("after.sql"));
   recover("confirm", "after.sql", "plan");
@@ -59,7 +89,7 @@ try {
   assert.equal(pin.audit_id, 12);
   assert.equal(pin.mfa, true);
   control("recovery", "check", "after.sql", "owner.json", "plan/next-checkpoint.json");
-  console.log("PASS local D1 export, prepare, apply, re-export and confirm");
+  console.log("PASS local D1 export, restore, prepare, apply, re-export and confirm");
 
   // Recreate a historical signed lease and its independently captured record.
   const expired = structuredClone(document);

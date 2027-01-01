@@ -6,6 +6,8 @@ nagiori は、端末同士を WireGuard でつなぐセルフホスト型のメ�
 
 **[v0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)** では、ワンタイム招待、役割別の管理画面、署名済み経路方針を追加しました。[ローカルで管理画面を試す](#ローカルで管理画面を試す)手順と[変更履歴（英語）](CHANGELOG.md)を参照してください。
 
+**開発中の v0.5.0-rc.2** では、管理 API、D1 復旧、NAT 越え、各 OS の経路設定の[受入試験](docs/verification.ja.md)を追加しました。検証にはこのソース一式を使ってください。下のデモ手順は公開済みの rc.1 用です。
+
 [基本設計書](docs/nagiori-design.ja.md) · [設計書PDF](docs/nagiori-design.ja.pdf) · [管理画面](docs/console.ja.md) · [検証結果](docs/verification.ja.md)
 
 [ダウンロード](https://github.com/penguin425/nagiori/releases) · [リリース手順とSHA-256の確認](docs/release.ja.md) · [脆弱性の非公開報告](SECURITY.ja.md)

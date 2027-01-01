@@ -63,7 +63,13 @@ enum Command {
     /// Run an IPv4 STUN observer with a closed candidate exchange. Never forwards data.
     Observer(traversal::Observer),
     /// Check provisional two-way UDP reachability without starting a VPN or relay.
-    NatCheck(traversal::Check),
+    NatCheck {
+        #[command(flatten)]
+        options: traversal::Check,
+        /// Report only path type and provisional reachability. Suppress runtime error details.
+        #[arg(long)]
+        redact: bool,
+    },
     /// Calculate the IPv4 MSP1 budget offline for a supplied outer MTU.
     PathMtu {
         /// Outer IPv4 limit in bytes, including IP and UDP headers.
@@ -470,7 +476,7 @@ fn accept(state: &Path, snapshot: &Path, approval: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
     let command = Cli::parse().command;
     #[cfg(target_os = "linux")]
     rustix::thread::set_no_new_privs(true)?;
@@ -478,7 +484,15 @@ fn main() -> Result<()> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     match command {
         Command::Observer(options) => traversal::serve(options)?,
-        Command::NatCheck(options) => traversal::check(options)?,
+        Command::NatCheck { options, redact } => match traversal::check(options, redact) {
+            Ok(()) => {}
+            Err(_) if redact => {
+                // Avoid anyhow's automatic backtrace, which can include private paths.
+                eprintln!("Error: NAT check failed");
+                return Ok(std::process::ExitCode::FAILURE);
+            }
+            Err(err) => return Err(err),
+        },
         Command::PathMtu {
             outer_mtu,
             inner_mtu,
@@ -742,5 +756,5 @@ fn main() -> Result<()> {
             direct,
         )?,
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }

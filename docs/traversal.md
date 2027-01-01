@@ -34,6 +34,8 @@ The command binds the node's signed IPv4 endpoint. If its address is not present
 
 A successful result is one JSON line per node. Compare `peer`, `generation`, `path` (`stun` or `lan`), `reachable: true`, `provisional: true` and the reciprocal `local_candidate` and `remote_candidate`. These fields disclose addresses. Protect or redact logs. A result cannot be reused as a credential.
 
+For field evidence, append `--redact` to both `nat-check` commands. A successful STUN check prints only `{"path":"stun","reachable":true,"provisional":true}` and leaves stderr empty. A failed check with valid CLI arguments exits `1` with empty stdout and a generic `NAT check failed` diagnostic. Keep process arguments, parser diagnostics and observer logs private. The flag applies only to the check result.
+
 ## Consent and address checks
 
 - A client holds the state lock, verifies the accepted snapshot, local approval and ACL, then uses one socket for STUN, signaling and both directions of the direct check. Each attempt has a fresh 96-bit ID. Each node signs its offers and acknowledgements with the Ed25519 identity pinned by the v3 configuration. The context binds network, owner, generation, manifest hash, directed peer IDs, protocol, application port, observer address and key, and lab mode. The signed message includes observed and optional LAN addresses, ports, sequence, consent stage, peer attempt ID and expiry.
@@ -56,7 +58,7 @@ The restricted [STUN Binding](https://www.rfc-editor.org/rfc/rfc8489) exchange u
 
 ## T14 verification
 
-Use the [Linux NAT lab prerequisites](relay.md) with iptables length and u32 matches. Run as a regular user in an environment supporting unprivileged namespaces.
+For a redacted JSON record covering T14 and T15, use the [combined Linux runner](direct.md#t15-verification). It requires TUN for T15. For T14 alone use the [Linux NAT lab prerequisites](relay.md) with iptables length and u32 matches. Run as a regular user in an environment supporting unprivileged namespaces. The detailed output contains addresses and test paths.
 
 ```sh
 cargo build --release --locked --features vendored-openssl
@@ -64,4 +66,14 @@ unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/traversal.py target/release/nagiori
 ```
 
-The isolated lab signs `direct-only`, runs two kernel SNAT mappings and an observer, and starts no relay. It checks ACL denial, missing consent, STUN success, mutually approved LAN, one-sided LAN consent, LAN failure with STUN fallback, blocked direct UDP and a mismatched observer pin. Firewall counters check exact source ports, destinations, sizes, probe budgets, zero unexpected UDP/TCP and no observer amplification. Routes must remain unchanged. This covers T14 in the isolated Linux topology. Physical routers, carrier NAT, Windows and macOS networks still need acceptance testing.
+The lab verifies two kernel SNAT mappings in both directions, signs `direct-only` and starts an observer without a relay. It exercises ten cases.
+
+| Scenario | Pass condition |
+|---|---|
+| Denied ACL | Both nodes refuse before sending any packet. |
+| Missing peer or mismatched observer pin | No direct probes. A lone node gets no signed candidate response. An incorrect pin prevents acceptance even when responses arrive. |
+| STUN, mutual LAN consent, one-sided LAN consent or blocked LAN | Both nodes report reciprocal provisional candidates for generation 1. Only mutual consent with working LAN selects LAN. Blocked LAN must exercise both candidates. |
+| STUN with `--redact` | Both nodes print exactly the three fields above and leave stderr empty. |
+| Direct UDP blocked in both directions or in just one | Both nodes refuse the path. Input counters prove that the selected direction dropped probes and the reverse direction received probes in the one-way trial. |
+
+Firewall counters check source ports, destinations, sizes, probe budgets, zero unexpected UDP/TCP and no observer amplification. Missing or malformed counter rows fail the test. Routes must remain unchanged. These checks cover the isolated Linux topology. Physical routers, carrier NAT, Windows and macOS networks still need acceptance testing.

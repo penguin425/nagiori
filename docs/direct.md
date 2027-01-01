@@ -49,15 +49,23 @@ If necessary, use `--listen LOCAL_IPV4:SIGNED_PORT` to bind a specific local add
 
 ## T15 verification
 
-Use the [Linux NAT lab prerequisites](relay.md) including TUN, unprivileged network namespaces and iptables length, u32 and limit matches. Run as an ordinary user from the source root.
+Use the [Linux NAT lab prerequisites](relay.md) including Python 3.12+, TUN, unprivileged user and network namespaces and iptables length, u32 and limit matches. Run as an ordinary user from the source root. This command runs [T14](traversal.md) and T15 in separate disposable namespaces.
 
 ```sh
 cargo build --release --locked --features vendored-openssl
+python3 -B tests/nat_acceptance.py target/release/nagiori --loss --negative > nat-results.json
+```
+
+Save the exit status and the single JSON record together with the tested revision. The record includes the scope, individual T14 and T15 outcomes and requested options. Raw child logs, addresses, IDs, keys and paths stay out of the record. Exit `0` means both suites passed, `1` means at least one suite failed or timed out and `2` means the prerequisites or arguments prevented a run. Treat `not_run` as unverified. Do not retry as root.
+
+The default run covers direct setup, two renewals, expiry, recovery and generation change. Add `--loss` for the first dropped key frame and `--negative` for the two activation refusals. Use both for the full table below. To diagnose T15 alone, run the detailed test locally and keep its unredacted logs private.
+
+```sh
 unshare --user --map-current-user --keep-caps --net -- \
   python3 -B tests/direct.py target/release/nagiori --loss --negative
 ```
 
-The isolated test uses two kernel SNAT mappings and a temporary observer. No relay is started. Keep the exit status and the following evidence from the same run. Redact addresses and peer IDs before sharing any operational logs.
+The isolated test verifies both kernel SNAT mappings in both directions before starting the temporary observer. No relay is started. Every key installation must report `path=direct-udp`. Firewall counters enforce the G08 discovery budgets and separately count the dropped key frames.
 
 | Scenario | Pass condition |
 |---|---|

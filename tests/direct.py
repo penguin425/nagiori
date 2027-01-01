@@ -17,11 +17,11 @@ import subprocess
 import tempfile
 import time
 
-from nat import PAIR, external, firewall, network, udp_sizes, verify_traffic
+from nat import PAIR, external, firewall, network, udp_sizes, verify_mapping, verify_traffic
 from netns import (NODES, REKEY_SECONDS, SET_PRIV, auto_payload, check_engines,
                    check_restored, exchange, issue_snapshot, listen, report_failures,
                    routes, status, stop, switch, tunnel)
-from traversal import OBSERVER, OBSERVER_ADDR, observer, signed
+from traversal import OBSERVER, OBSERVER_ADDR, observer, packet_counts, signed
 
 
 KEY_FRAME = ("-m", "u32", "--u32", "28=0x4e474b31")  # NGK1
@@ -53,31 +53,28 @@ def instrument(ns):
             firewall("-A", "T15", "-p", proto, "-j", "DROP")
 
 
-def counts(chain):
-    rows = firewall("-n", "-v", "-x", "-L", chain).splitlines()
-    return [int(c[0]) for row in rows if len(c := row.split()) >= 3
-            and c[2] in ("RETURN", "DROP")]
-
-
 def counters(ns):
     result = {}
     for name, _ in PAIR:
         switch(ns[name])
-        row = dict(zip(LABELS, counts("T15"), strict=True))
-        if row["tcp"] or row["udp"]:
+        values = packet_counts("T15", ["RETURN"] * 5 + ["DROP"] * 2)
+        row = dict(zip(LABELS, values, strict=True))
+        if (row["tcp"] or row["udp"] or not 1 <= row["binding"] <= 5
+                or not 1 <= row["poll"] <= 32 or row["probe"] > 16):
             raise RuntimeError(f"{name} sent unexpected underlay traffic: {row}")
         result[name] = row
     return result
 
 
 @contextmanager
-def drop_keys(ns, *, once=False):
+def drop_keys(ns, *, once=False, proofs=False):
     """Keep WireGuard UDP available. Block NGK1 only on the selected link."""
-    nodes = PAIR[:1] if once else PAIR
+    nodes = PAIR[:1] if once or proofs else PAIR
     with ExitStack() as cleanup:
         for name, peer in nodes:
             switch(ns[name])
-            rule = ("OUTPUT", "-o", "eth0", *udp(name, external(peer)), *KEY_FRAME,
+            size = ("-m", "length", "--length", "1452") if proofs else ()
+            rule = ("OUTPUT", "-o", "eth0", *udp(name, external(peer)), *KEY_FRAME, *size,
                     "-j", "T15_LOSS")
             firewall("-N", "T15_LOSS")
             cleanup.callback(firewall, "-X", "T15_LOSS")
@@ -91,7 +88,7 @@ def drop_keys(ns, *, once=False):
         dropped = 0
         for name, _ in nodes:
             switch(ns[name])
-            dropped += counts("T15_LOSS")[0]
+            dropped += packet_counts("T15_LOSS", ["DROP"])[0]
         if (once and dropped != 1) or not dropped:
             raise RuntimeError(f"unexpected NGK1 loss count: {dropped}")
         print(f"PASS   dropped {dropped} NGK1 packets, ordinary UDP remained available", flush=True)
@@ -127,11 +124,11 @@ def wait_keys(lab, engines, serial, *, expires_by=None):
         ready = True
         for node, peer in PAIR:
             log = (lab / f"{node}.log").read_text(errors="replace")
-            installs = re.findall(r"auto-key peer=(\S+) generation=(\d+) serial=(\d+)\b", log)
-            expected = [(peer, "1", str(i)) for i in range(1, serial + 1)]
+            installs = re.findall(r"auto-key peer=(\S+) generation=(\d+) serial=(\d+)([^\n]*)\n", log)
+            expected = [(peer, "1", str(i), " path=direct-udp") for i in range(1, serial + 1)]
             if installs != expected[:len(installs)]:
                 raise RuntimeError(f"unexpected key install on {node}: {installs}")
-            if installs != expected or (expired and f"auto-key expired peer={peer} " not in log):
+            if installs != expected or (expired and f"auto-key expired peer={peer} generation=1\n" not in log):
                 ready = False
         if ready:
             print(f"PASS   both nodes at serial {serial}, expired={expired}", flush=True)
@@ -198,12 +195,7 @@ def negative_trials(binary, lab, ns, fourth, initial):
             if not mixed:
                 # Drop full-size proofs in one direction. Both TLS streams and
                 # smaller G08 probes must still work. No WG key may activate.
-                switch(ns["laptop"])
-                rule = ("OUTPUT", "-o", "eth0", *udp("laptop", external("server")),
-                        *KEY_FRAME, "-m", "length", "--length", "1452", "-j", "DROP")
-                firewall("-I", *rule)
-                active.callback(firewall, "-D", *rule)
-                active.callback(switch, ns["laptop"])
+                active.enter_context(drop_keys(ns, proofs=True))
             engines = start(active, binary, lab, ns, pin, mixed=mixed)
             for name, process in engines.items():
                 if process.wait(timeout=15) != 1:
@@ -211,12 +203,8 @@ def negative_trials(binary, lab, ns, fourth, initial):
                 log = (lab / f"{name}.log").read_text(errors="replace")
                 if "serial=" in log or "consent" not in log and "authorization expired" not in log:
                     raise RuntimeError(f"{case} unexpected result for {name}")
-            if not mixed:
-                switch(ns["laptop"])
-                if not counts("OUTPUT")[0]:
-                    raise RuntimeError("no full-size confirmation packets dropped")
             for name, row in counters(ns).items():
-                if (not row["poll"] or row["wireguard"] or bool(row["key"]) == mixed
+                if (row["wireguard"] or bool(row["key"]) == mixed
                         or bool(row["probe"]) == mixed):
                     raise RuntimeError(f"{case} unexpected traffic on {name}: {row}")
         check_restored(ns, initial)
@@ -233,6 +221,7 @@ def run(binary, loss, negative):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         os.environ["XTABLES_LOCKFILE"] = str(Path(tmp) / "xtables.lock")
         clients, fourth = network(stack, False)
+        verify_mapping(clients, fourth)
         ns = {name: clients[name] for name, _ in PAIR}
         initial = {}
         for name, fd in ns.items():

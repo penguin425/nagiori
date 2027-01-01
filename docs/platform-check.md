@@ -4,7 +4,32 @@
 
 Use [platform_check.py](../scripts/platform_check.py) with Python 3.11+ in a disposable lab. It reads a plan and local OS network tables. It never starts or stops a VPN, changes routes, probes hosts or reads signing keys. Run the observer in a separate terminal on the same computer, in the same network namespace. Keep it running through the entire exercise. On Linux use the [isolated TUN launcher](../crates/net/README.md). On Windows or macOS follow the [desktop guide](desktop.md) for the engine.
 
-## Record a run
+## Check a native build without opening a tunnel
+
+Run [platform_preflight.py](../tests/platform_preflight.py) from the repository or extracted archive with a trusted native binary. Use Python 3.13 as in CI. No elevation, Wintun DLL or TUN launcher is required. The test creates disposable keys in a private temporary directory, runs `demo --pq auto` and three `up --dry-run` commands, then removes the directory. Keep the temporary location private if interrupted.
+
+These examples use the archive paths. For a local build, substitute the path to your executable.
+
+```sh
+binary=bin/nagiori
+python3.13 -I tests/platform_preflight.py "$binary" > native-preflight.json
+```
+
+```powershell
+$binary = '.\bin\nagiori.exe'
+py -3.13 -I tests/platform_preflight.py $binary | Set-Content -Encoding utf8 .\native-preflight.json
+if ($LASTEXITCODE -ne 0) { throw "Inspect the preflight report" }
+```
+
+Save only the redacted JSON. Expect scenario `native_preflight`, exit 0, `ready` and nine true checks.
+
+* `baseline_clear` and `overlay_clear` check for conflicts with the demo before and after the commands.
+* `plan_1`, `plan_2` and `plan_3` correspond to admin, laptop and server. Each must specify the platform interface, its own /32, exactly the two other /32s, MTU 1380 and the expected list of settings to leave unchanged.
+* `defaults_unchanged`, `links_unchanged`, `addresses_unchanged` and `routes_unchanged` compare the two OS samples. A changed default route, overlay conflict or mismatched plan fails the check. Other inventory drift is inconclusive. Both outcomes block a successful build check.
+
+On collection or execution errors, `stage` and `reason` identify the failure without logging native output. For `before` or `after`, check permission to read Linux iproute2 tables, macOS `ifconfig` and `netstat`, or Windows PowerShell 5.1 NetAdapter and NetTCPIP. For `demo` check the temporary directory permissions, including inherited ACLs on macOS and local NTFS storage on Windows. For `dry_run_N` check the native CLI and host routing prerequisites. For `plan_N` check the plan format. Missing checks remain unverified. The test never exercises live traffic or cleanup of a running VPN.
+
+## Record a live run
 
 Use a private directory outside the repository. Set `tool` to the absolute path of the script. Generate a fresh plan with the same options you will use for the connection, including the interface and relay ticket if applicable. The plan contains private network addresses. Do not attach it to the test report. Retain the normal privileges of each program. The observer needs only permission to read the network tables and plan.
 

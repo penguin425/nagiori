@@ -6,17 +6,17 @@ Use this procedure for [organization mode](organizations.md) with the matching W
 
 ## Rehearse without a Cloudflare account
 
-Start with a private copy of the source tree on Linux, Node.js 24.22 or later in the 24.x series and a trusted local installation of Wrangler 4.173.1. The last command uses local D1 only. It creates a private temporary directory, uses synthetic credentials and deletes its own files. Supply the absolute path to Wrangler's JavaScript entry point or omit it when installed under `control/node_modules`.
+Use a private source checkout on Linux with Node.js 24.22 or later in the 24.x series. The lockfile pins Wrangler 4.173.1. The rehearsal uses synthetic credentials and local D1 databases in a private temporary directory and removes them when it exits.
 
 ```sh
 umask 077
 cd control
-npm ci --ignore-scripts
+npm ci --include=dev --ignore-scripts
 npm test
-node test/d1-recovery.js /path/to/node_modules/wrangler/bin/wrangler.js
+npm run test:d1
 ```
 
-Expect both local D1 checks to pass. The first generates the schema, writes synthetic state, exports, prepares, applies and verifies a fresh export. The second exercises a signed lease renewal larger than one SQL statement. Node tests additionally cover stale copies, missing decisions, wrong networks, blocked WebSocket notifications, rejection of unsafe SQL and independent operation of a second network.
+Expect exit 0 and four `PASS` lines. The test exports a database and records an independent checkpoint. Two fresh imports simulate a reactivated certificate and a lost record of a spent invitation. Both must fail before any recovery plan is created. A third import must match the checkpoint, accept a new seal and pass a second export check. The final test renews an expired lease across multiple SQL statements. Keep only the status lines with the tested revision. Live Time Travel remains untested. Node tests additionally cover stale copies, missing decisions, wrong networks, blocked WebSocket notifications, rejection of unsafe SQL and independent operation of a second network.
 
 ## 1. Preserve a trusted checkpoint
 

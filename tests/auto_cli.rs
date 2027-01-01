@@ -547,6 +547,37 @@ fn relay_bounds_are_checked_before_signing_and_no_legacy_fallback() {
 }
 
 #[test]
+fn redacted_nat_check_suppresses_runtime_error_context() {
+    let base = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_nagiori"))
+        .current_dir(base.path())
+        .args([
+            "nat-check",
+            "--state",
+            "private-missing-state",
+            "--peer",
+            "private-server",
+            "--port",
+            "443",
+            "--observer",
+            "192.0.2.17:53001",
+            "--observer-key",
+            "private-observer-key",
+            "--lab",
+            "--redact",
+        ])
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stderr).unwrap().trim(),
+        "Error: NAT check failed"
+    );
+}
+
+#[test]
 fn signed_path_changes_require_approval_even_with_identical_acls() {
     const RELAY: &str = "192.0.2.1:52200";
     let base = tempfile::tempdir().unwrap();

@@ -4,7 +4,32 @@
 
 使い捨ての検証環境で、Python 3.11以上と [platform_check.py](../scripts/platform_check.py) を使う。検査ツールは変更計画とローカルOSのネットワーク情報を読み取る。VPNの起動・停止、経路変更、外部への疎通確認、署名鍵の読み取りは行わない。同じマシンの同じネットワーク名前空間で別のターミナルを開き、検査中はツールを起動したままにする。VPN本体はLinuxでは[隔離環境用TUNランチャー](../crates/net/README.ja.md)、WindowsとmacOSでは[接続手順](desktop.ja.md)に従う。
 
-## 検査を記録する
+## トンネルを開かずに各OS向けのビルドを確認する
+
+リポジトリまたは配布物の展開先で、信頼できる実行ファイルを指定して [platform_preflight.py](../tests/platform_preflight.py) を実行する。CIと同じPython 3.13を使う。権限昇格、Wintun DLL、TUNランチャーは不要。専用の非公開一時ディレクトリで `demo --pq auto` により使い捨ての鍵を生成し、`up --dry-run` を3台分実行した後、ディレクトリを削除する。途中で中断した場合も一時ファイルは非公開とする。
+
+以下は配布物での実行例。ローカルビルドでは実行ファイルのパスを読み替える。
+
+```sh
+binary=bin/nagiori
+python3.13 -I tests/platform_preflight.py "$binary" > native-preflight.json
+```
+
+```powershell
+$binary = '.\bin\nagiori.exe'
+py -3.13 -I tests/platform_preflight.py $binary | Set-Content -Encoding utf8 .\native-preflight.json
+if ($LASTEXITCODE -ne 0) { throw "Inspect the preflight report" }
+```
+
+機微情報を除いたJSONだけを保管する。試験種別が `native_preflight`、終了コードが0、結果が `ready`、全9項目がtrueであることを確認する。
+
+* `baseline_clear` と `overlay_clear` は実行前後にデモ設定との競合がないことを確認する。
+* `plan_1`、`plan_2`、`plan_3` は順にadmin、laptop、serverの計画を検査する。OSに応じたインターフェース、自端末の /32、他の2台だけへの /32 経路、MTU 1380、変更しない設定の一覧を照合する。
+* `defaults_unchanged`、`links_unchanged`、`addresses_unchanged`、`routes_unchanged` はOSの観測結果を実行前後で比較する。既定経路の変更、デモ設定との競合、計画の不一致があれば不合格とする。それ以外の状態変化は判定不能とする。どちらの場合もビルド検査は合格しない。
+
+情報取得やコマンドの実行に失敗すると、未加工の出力を残さずに `stage` と `reason` で失敗箇所を示す。`before` と `after` では Linuxのiproute2、macOSの `ifconfig` と `netstat`、Windows PowerShell 5.1のNetAdapterとNetTCPIPによる読み取り権限を確認する。`demo` では一時ディレクトリの権限、macOSでのACL継承、WindowsでのローカルNTFS利用を確認する。`dry_run_N` ではCLIと経路の前提条件、`plan_N` では計画の書式を確認する。記録されていない項目は未検証。この試験では実通信や稼働中のVPN終了後の復元を検証しない。
+
+## 実際に接続して検査を記録する
 
 リポジトリ外に非公開の作業ディレクトリを用意し、`tool` に検査スクリプトの絶対パスを設定する。インターフェース名や必要な中継用チケットなど、実際の接続と同じオプションで最新の計画を生成する。計画ファイルには内部のアドレスが含まれるので検査報告に添付しない。各プログラムは通常の権限で動かす。検査ツールにはネットワーク情報と計画を読み取る権限だけが必要になる。
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0-rc.2 (unreleased)
+
+- Check an authorized [staging API](docs/edge-check.md) against a locally verified snapshot. `make dev-test` runs the same checks over loopback mTLS and tests loss of access after revocation.
+- Rehearse [recovery](docs/recovery.md) on fresh local D1 databases. Two incomplete restores must fail before any activation plan can be issued.
+- Use [`nat-check --redact`](docs/traversal.md) to share the type of path and provisional reachability without publishing device names or addresses. The default output stays compatible.
+- Run [direct path and rekey tests](docs/direct.md) in isolated Linux namespaces. The summary distinguishes missing prerequisites from failed checks.
+- Verify all three demo plans and compare host routing before and after each [native preflight](docs/platform-check.md) on the four build targets.
+- Pin Wrangler for the D1 rehearsal and update the direct and Miniflare copies of `ws` to 8.23.4. The VPN protocol and D1 schema are unchanged.
+
 ## [0.5.0-rc.1](https://github.com/penguin425/nagiori/releases/tag/v0.5.0-rc.1)
 
 **Release candidate for isolated testing.** This version adds a complete local enrollment demo and opt-in experiments for connecting peers behind IPv4 NAT. The v3 key exchange and authentication design still needs independent review.

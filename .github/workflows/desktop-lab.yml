@@ -56,7 +56,7 @@ jobs:
           python -I scripts/verify_release.py --version "$version" --commit "$commit" "lab/$archive"
           cd lab
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -p "$archive" nagiori/bin/nagiori.exe > nagiori.exe
+            python -I -c 'import sys, zipfile, pathlib; pathlib.Path("nagiori.exe").write_bytes(zipfile.ZipFile(sys.argv[1]).read("nagiori/bin/nagiori.exe"))' "$archive"
           else
             tar -xOf "$archive" nagiori/bin/nagiori > nagiori
             chmod 700 nagiori
@@ -70,9 +70,20 @@ jobs:
           # This is the Cargo.lock dependency. Never include the DLL in an archive.
           curl -fsSL --proto '=https' --retry 3 -o dependency.crate \
             https://static.crates.io/crates/wintun-bindings/wintun-bindings-0.7.41.crate
-          echo 'c85429f32cb9bc9b769d3f539abc79791d29a330765cf51d85bcddf450058df8  dependency.crate' | sha256sum --check
-          tar -xzOf dependency.crate wintun-bindings-0.7.41/wintun/bin/amd64/wintun.dll > wintun.dll
-          echo 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce  wintun.dll' | sha256sum --check
+          python -I - <<'PY'
+          import hashlib
+          import tarfile
+          from pathlib import Path
+
+          crate = Path("dependency.crate")
+          if hashlib.sha256(crate.read_bytes()).hexdigest() != "c85429f32cb9bc9b769d3f539abc79791d29a330765cf51d85bcddf450058df8":
+              raise SystemExit("Unexpected dependency checksum")
+          with tarfile.open(crate) as archive:
+              dll = archive.extractfile("wintun-bindings-0.7.41/wintun/bin/amd64/wintun.dll").read()
+          if hashlib.sha256(dll).hexdigest() != "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce":
+              raise SystemExit("Unexpected x64 DLL checksum")
+          Path("wintun.dll").write_bytes(dll)
+          PY
       - name: Check Authenticode and exercise Wintun
         if: runner.os == 'Windows'
         shell: pwsh

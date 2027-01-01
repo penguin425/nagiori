@@ -1,0 +1,94 @@
+name: Desktop tunnel lab
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['lab/desktop/**']
+    paths:
+      - .github/workflows/desktop-lab.yml
+      - scripts/platform_check.py
+      - tests/desktop_lifecycle.py
+      - tests/platform_preflight.py
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    # Only run trusted lab branches or an explicit dispatch on main. Never run
+    # PR checkout code with elevated privileges or use a persistent machine.
+    if: >-
+      github.repository == 'penguin425/nagiori' &&
+      (startsWith(github.ref, 'refs/heads/lab/desktop/') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            archive: macos-arm64.tar.gz
+          - runner: macos-15-intel
+            archive: macos-x86_64.tar.gz
+          - runner: windows-2025
+            archive: windows-x86_64.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Verify the published candidate before testing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          version=0.5.0-rc.2
+          commit=5e93f2f8d583d12055f38f98b8f857c8dd49f91f095c0a7e74747c535e96bccc
+          archive="nagiori-$version-$PLATFORM"
+          mkdir -m 700 lab
+          gh release download "v$version" --dir lab --pattern "$archive" --pattern "nagiori-$version-SHA256SUMS.txt"
+          python -I scripts/verify_release.py --version "$version" --commit "$commit" "lab/$archive"
+          cd lab
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            unzip -p "$archive" nagiori/bin/nagiori.exe > nagiori.exe
+          else
+            tar -xOf "$archive" nagiori/bin/nagiori > nagiori
+            chmod 700 nagiori
+          fi
+      - name: Stage only the pinned x64 Wintun dependency in the Windows VM
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: lab
+        run: |
+          set -euo pipefail
+          # This is the Cargo.lock dependency. Never include the DLL in an archive.
+          curl -fsSL --proto '=https' --retry 3 -o dependency.crate \
+            https://static.crates.io/crates/wintun-bindings/wintun-bindings-0.7.41.crate
+          echo 'c85429f32cb9bc9b769d3f539abc79791d29a330765cf51d85bcddf450058df8  dependency.crate' | sha256sum --check
+          tar -xzOf dependency.crate wintun-bindings-0.7.41/wintun/bin/amd64/wintun.dll > wintun.dll
+          echo 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce  wintun.dll' | sha256sum --check
+      - name: Check Authenticode and exercise Wintun
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath .\lab\wintun.dll
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'WireGuard LLC') {
+            throw 'Unexpected Wintun publisher or signature'
+          }
+          foreach ($mode in 'normal','forced') {
+            python -IB tests/desktop_lifecycle.py --disposable-vm $mode lab/nagiori.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Exercise utun in the disposable macOS VM
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in normal forced; do
+            sudo -n "$(command -v python)" -IB tests/desktop_lifecycle.py --disposable-vm "$mode" lab/nagiori
+          done

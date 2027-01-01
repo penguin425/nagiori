@@ -16,6 +16,7 @@ per client and a second isolated bridge. No external network or host rules are u
 """
 import argparse
 from contextlib import ExitStack, contextmanager
+from ipaddress import IPv4Network
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,16 @@ PAIR = (("laptop", "server"), ("server", "laptop"))
 HOST_LINKS = tuple(pair for node, _ in PAIR for pair in ((node, "admin"), ("admin", node)))
 HOST_LIMIT = 1_048_576
 LOCAL_LIMIT = 8192
+UNDERLAY = IPv4Network("192.0.2.0/24")
+
+
+def signed(name):
+    index, port = NODES[name]
+    return str(UNDERLAY[index]), port
+
+
+def carrier_gateway(name):
+    return f"100.64.{NODES[name][0]}.1"
 
 
 def external(name):
@@ -96,7 +107,7 @@ def carrier_namespace(stack):
 
 def add_carrier(stack, name, inside, outside):
     index, _ = NODES[name]
-    gateway = f"100.64.{index}.1"
+    gateway = carrier_gateway(name)
     source, port = shared(name)
     address, mapped = external(name)
     router = carrier_namespace(stack)
@@ -136,7 +147,8 @@ def network(stack, discover, *, double_nat=False):
     if discover:
         count_mtu_probes()
     carriers = {}
-    for name, (idx, port) in NODES.items():
+    for name in NODES:
+        source, port = signed(name)
         if double_nat:
             carriers[name] = add_carrier(stack, name, bridge, outside)
         switch(ns[name])
@@ -145,11 +157,11 @@ def network(stack, discover, *, double_nat=False):
             gateway = carriers[name][1]
             ip("addr", "add", f"{address}/30", "dev", "eth0")
             for dest in ("198.51.100.0/24", f"{RELAY[0]}/32"):
-                ip("route", "add", dest, "via", gateway, "dev", "eth0", "src", f"192.0.2.{idx}")
+                ip("route", "add", dest, "via", gateway, "dev", "eth0", "src", source)
         else:
             address, mapped = external(name)
             ip("addr", "add", f"{address}/24", "dev", "eth0")
-            ip("route", "replace", "198.51.100.0/24", "dev", "eth0", "src", f"192.0.2.{idx}")
+            ip("route", "replace", "198.51.100.0/24", "dev", "eth0", "src", source)
         firewall("-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-p", "udp",
                  "--sport", str(port), "-j", "SNAT", "--to-source", f"{address}:{mapped}")
         firewall("-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-p", "tcp",
@@ -187,24 +199,29 @@ def verify_mapping(name, client, receiver, address, expected):
     """Observe actual translations before starting nagiori. Use a separate receiver
     port so this preflight never establishes any of the direct peer mappings.
     """
+    if address not in (RELAY[0], carrier_gateway(name)):
+        raise RuntimeError("unexpected NAT observer address")
+    source = signed(name)
+    target = (address, RELAY[1] - 1)
     switch(receiver)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as observer:
-        observer.bind((address, RELAY[1] - 1))
+        observer.bind(target)
         observer.settimeout(5)
         switch(client)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            index, port = NODES[name]
-            sender.bind((f"192.0.2.{index}", port))
+            sender.bind(source)
+            if sender.getsockname() != source or observer.getsockname() != target:
+                raise RuntimeError("unexpected NAT lab socket binding")
             sender.settimeout(4)
             message = os.urandom(16)
-            sender.sendto(message, observer.getsockname())
+            sender.sendto(message, target)
             received, addr = observer.recvfrom(64)
             if received != message or addr != expected:
                 raise RuntimeError(f"{name}: unexpected UDP mapping {addr}")
             observer.sendto(message, addr)
-            if sender.recvfrom(64) != (message, observer.getsockname()):
+            if sender.recvfrom(64) != (message, target):
                 raise RuntimeError(f"{name}: broken reverse mapping")
-            print(f"SNAT   {name} UDP {port} -> {addr[0]}:{addr[1]}", flush=True)
+            print(f"SNAT   {name} UDP {source[1]} -> {addr[0]}:{addr[1]}", flush=True)
 
 
 def start(stack, nagiori, lab, ns, relay, force_locally, stats, compare, legacy, discover, peer_lab,

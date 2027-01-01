@@ -17,11 +17,11 @@ import subprocess
 import tempfile
 import time
 
-from nat import PAIR, external, firewall, network, udp_sizes, verify_traffic
+from nat import PAIR, external, firewall, network, signed, udp_sizes, verify_traffic
 from netns import (NODES, REKEY_SECONDS, SET_PRIV, auto_payload, check_engines,
                    check_restored, exchange, issue_snapshot, listen, report_failures,
                    routes, status, stop, switch, tunnel)
-from traversal import OBSERVER, OBSERVER_ADDR, observer, packet_counts, signed
+from traversal import OBSERVER, OBSERVER_ADDR, observer, packet_counts
 
 
 KEY_FRAME = ("-m", "u32", "--u32", "28=0x4e474b31")  # NGK1

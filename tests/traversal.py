@@ -19,13 +19,8 @@ import tempfile
 import time
 
 from nat import (PAIR, RELAY as OBSERVER, RELAY_ADDR as OBSERVER_ADDR, external, firewall,
-                 network)
-from netns import NODES, SET_PRIV, auto_payload, routes, stop, switch
-
-
-def signed(name):
-    index, port = NODES[name]
-    return f"192.0.2.{index}", port
+                 network, signed)
+from netns import SET_PRIV, auto_payload, routes, stop, switch
 
 
 def endpoint(address):

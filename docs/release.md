@@ -88,7 +88,7 @@ NAGIORI_PACKET_SEED=12345 NAGIORI_PACKET_CASES=10000 cargo test --locked -p nagi
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Release tags and manual runs also require the reusable Worker and sync tests, including local recovery, mTLS enrollment, roles, reports, MFA and notification fallback. The manual run adds a native demo and [read-only network preflight](platform-check.md) on each build host. It never opens a tunnel.
+Release tags and manual runs also require the reusable Worker and sync tests, including local recovery, mTLS enrollment, roles, reports, MFA and notification fallback. Pull requests, tags and manual builds run a native demo and [read-only network preflight](platform-check.md) on each build host. The separate Linux [NAT suite](direct.md) uses temporary tunnels inside isolated namespaces. A test failure blocks the build. A runner without the required kernel features reports an explicit warning and supplies no T14/T15 evidence.
 
 ### Dependency audit
 

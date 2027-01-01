@@ -49,7 +49,13 @@ def unique(pairs):
 def read_plan(path, platform):
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_size <= 65536)
-    row = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    return parse_plan(path.read_bytes(), platform)
+
+
+def parse_plan(raw, platform):
+    require(len(raw) <= 65536)
+    row = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(row, dict))
     require(set(row) == {"ifname", "address", "routes", "mtu", "unchanged"})
     extras = ["ip_rules", "netfilter", "fwmark"] if platform == "linux" else ["firewall"]
     require(row["unchanged"] == ["dns", "default_route", *extras])
@@ -138,15 +144,17 @@ def darwin(addresses, routes):
 # interface data is interpolated into command strings.
 WINDOWS = r"""
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $mtus = @{}
 Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore | ForEach-Object {
-    $mtus[[int]$_.InterfaceIndex] = [int]$_.NlMtuBytes
-    if (-not $mtus[[int]$_.InterfaceIndex]) { $mtus[[int]$_.InterfaceIndex] = [int]$_.NlMtu }
+    # The IPv4 loopback MTU can be UInt32.MaxValue.
+    $mtus[[int]$_.InterfaceIndex] = [uint32]$_.NlMtuBytes
+    if (-not $mtus[[int]$_.InterfaceIndex]) { $mtus[[int]$_.InterfaceIndex] = [uint32]$_.NlMtu }
 }
 [pscustomobject]@{
     links = @(Get-NetAdapter -IncludeHidden | ForEach-Object {
-        [pscustomobject]@{ name=$_.Name; guid=[string]$_.InterfaceGuid; mtu=[int]$mtus[[int]$_.ifIndex] }
+        [pscustomobject]@{ name=$_.Name; guid=[string]$_.InterfaceGuid; mtu=[uint32]$mtus[[int]$_.ifIndex] }
     })
     addresses = @(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore |
         Select-Object InterfaceAlias, IPAddress, PrefixLength)
@@ -180,7 +188,7 @@ def run(*command):
         cwd = r"C:\Windows\System32"
         env = {**os.environ, "PATH": cwd + r";C:\Windows",
                "PSModulePath": cwd + r"\WindowsPowerShell\v1.0\Modules"}
-    result = subprocess.run(command, env=env, cwd=cwd, check=True, timeout=20,
+    result = subprocess.run(command, env=env, cwd=cwd, check=True, timeout=60 if sys.platform == "win32" else 20,
                             stdin=subprocess.DEVNULL, capture_output=True)
     require(not result.stderr and len(result.stdout) <= 16 * 1024 * 1024)
     return result.stdout.decode("utf-8")
@@ -249,6 +257,13 @@ def observe(plan, scenario, report):
     return "pass" if report["restored"] else "inconclusive"
 
 
+def emit(scenario, result, checks, **details):
+    print(json.dumps(dict(schema=1, platform=sys.platform, scenario=scenario,
+                          observed_at=datetime.now(timezone.utc).isoformat(),
+                          result=result, checks=checks, **details)))
+    return {"ready": 0, "pass": 0, "fail": 1, "inconclusive": 2}[result]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("scenario", choices=["preflight", "normal", "forced"])
@@ -261,10 +276,7 @@ def main():
             AttributeError, OverflowError, EOFError, KeyboardInterrupt, subprocess.SubprocessError):
         # Never include raw OS output, routes, addresses, filenames or exception text.
         result = "inconclusive"
-    print(json.dumps(dict(schema=1, platform=sys.platform, scenario=args.scenario,
-                          observed_at=datetime.now(timezone.utc).isoformat(),
-                          result=result, checks=checks)))
-    return {"ready": 0, "pass": 0, "fail": 1, "inconclusive": 2}[result]
+    return emit(args.scenario, result, checks)
 
 
 if __name__ == "__main__":

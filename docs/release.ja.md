@@ -71,7 +71,7 @@ macOS では `shasum -a 256 nagiori-0.5.0-rc.1-macos-arm64.tar.gz`、Windows の
 
 ## CI で確認する範囲
 
-タグ公開と手動実行ではWorkerと同期の共通試験も必須になる。ローカルでの復旧、mTLSでの登録、役割、端末報告、MFA、通知障害時のポーリングを検査する。手動実行時は各ビルド環境でデモと[経路の事前確認](platform-check.ja.md)も実行する。トンネルは開かない。
+タグ公開と手動実行ではWorkerと同期の共通試験も必須になる。ローカルでの復旧、mTLSでの登録、役割、端末報告、MFA、通知障害時のポーリングを検査する。PR、タグ、手動実行の各ビルド環境でデモと[経路の事前確認](platform-check.ja.md)を実行する。別途 Linux で行う [NAT 試験](direct.ja.md)は、隔離した名前空間内で一時的なトンネルを使用する。試験に失敗するとビルドも失敗する。実行環境に必要なカーネル機能がなければ警告を出し、T14・T15 の証跡には数えない。
 
 [ワークフロー](https://github.com/penguin425/nagiori/blob/main/.github/workflows/ci.yml) は Rust stable を使い、Linux で書式、Clippy、ワークスペースのテスト、ループバック通信、端末承認、管理画面、梱包処理を確認する。各 OS の配布ビルドでは `nagiori --version` を検査する。TUN を使う実通信の検証範囲は[検証記録](verification.ja.md)を参照。
 

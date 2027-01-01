@@ -10,6 +10,11 @@ from unittest.mock import patch
 
 from scripts import platform_check as pc
 
+if __package__:
+    from . import platform_preflight as native
+else:
+    import platform_preflight as native
+
 
 def plan():
     return {"ifname": "mesh0", "address": "10.250.0.2/32",
@@ -142,6 +147,138 @@ class Observer(unittest.TestCase):
             pc.linux("[]", '[{"nexthops":[]}]')
         with self.assertRaises(ValueError):
             pc.darwin("", "header only")
+
+    def test_windows_collector_keeps_unsigned_mtu_and_uses_system_modules(self):
+        data = dict(links=[dict(name="LAN", guid="a", mtu=4294967295)],
+                    addresses=[dict(InterfaceAlias="LAN", IPAddress="192.0.2.5", PrefixLength=24)],
+                    routes=[dict(InterfaceAlias="LAN", DestinationPrefix="0.0.0.0/0", NextHop="192.0.2.1",
+                                 InterfaceIndex=1, RouteMetric=50, InterfaceMetric=30)])
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(data).encode(), stderr=b"")
+        with patch.object(pc.sys, "platform", "win32"), patch.object(subprocess, "run", return_value=result) as run:
+            self.assertEqual(pc.capture().links["lan"], (4294967295, "a"))
+        command, options = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(command[0], r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        self.assertEqual(options["env"]["PSModulePath"], r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules")
+        self.assertIn("-NoProfile", command)
+        self.assertIn("-NonInteractive", command)
+        self.assertIn("[uint32]$_.NlMtuBytes", command[-1])
+        self.assertNotRegex(command[-1], r"(?i)\b(?:Set|New|Remove)-Net")
+
+    def test_darwin_collector_ignores_expiration_but_keeps_gateway_changes(self):
+        links = "en0: flags=123 mtu 1500\n\tinet 192.0.2.1 netmask 0xffffff00\n"
+        routes = ("Internet:\nDestination Gateway Flags Netif Expire\n"
+                  "default 192.0.2.2 UGScg en0\n192.0.2.2 1:2:3:4:5:6 UHLWIi en0 1178\n")
+        with patch.object(pc.sys, "platform", "darwin"), \
+                patch.object(pc, "run", side_effect=[links, routes]) as run:
+            state = pc.capture()
+        self.assertEqual([call.args for call in run.call_args_list],
+                         [("/sbin/ifconfig", "-a"), ("/usr/sbin/netstat", "-rn", "-f", "inet")])
+        self.assertEqual(state, pc.darwin(links, routes.replace("1178", "1174")))
+        changed = pc.darwin(links, routes.replace("192.0.2.2", "192.0.2.3"))
+        self.assertNotEqual(pc.defaults(state), pc.defaults(changed))
+
+
+class NativePreflight(unittest.TestCase):
+    def exercise(self, *, platform="linux", before=None, after=None, replacements=None):
+        nodes = {"admin": "10.250.0.2/32", "laptop": "10.250.0.3/32", "server": "10.250.0.5/32"}
+        events = []
+        states = iter([before or linux(), after or linux()])
+        root = None
+
+        def sample():
+            events.append("sample")
+            state = next(states)
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        def run(command, **kwargs):
+            nonlocal root
+            self.assertEqual(command[0], Path(__file__).resolve())
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertTrue(kwargs["capture_output"] and kwargs["check"])
+            self.assertGreater(kwargs["timeout"], 0)
+            lab = Path(kwargs["cwd"]) / "demo"
+            if command[1] == "demo":
+                events.append("demo")
+                self.assertEqual(command[2:], ["--pq", "auto", "--dir", lab])
+                root = lab.parent
+                lab.mkdir()
+                (lab / "private-key").write_bytes(b"secret")
+                output = b"secret"
+            else:
+                node = command[4].name
+                events.append(node)
+                self.assertEqual(command[1:], ["up", "--dry-run", "--state", root / "demo" / node,
+                                               "--snapshot", root / "demo" / "snapshot.json"])
+                row = dict(plan(), address=nodes[node], routes=sorted(set(nodes.values()) - {nodes[node]}),
+                           mtu=1380)
+                if platform != "linux":
+                    row.update(ifname="utunN" if platform == "darwin" else "mesh0",
+                               unchanged=["dns", "default_route", "firewall"])
+                change = (replacements or {}).get(node, {})
+                if isinstance(change, Exception):
+                    raise change
+                output = change if isinstance(change, bytes) else json.dumps(dict(row, **change)).encode()
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr=b"secret")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(pc.sys, "platform", platform), patch.object(native.observer, "capture", sample), \
+                patch.object(subprocess, "run", run), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = native.main([__file__])
+        if root:
+            self.assertFalse(root.exists())
+        self.assertEqual(stderr.getvalue(), "")
+        for marker in ["secret", "10.250.", "192.0.", "mesh0", "utun", "private", __file__, *nodes]:
+            self.assertNotIn(marker, stdout.getvalue())
+        record = json.loads(stdout.getvalue())
+        self.assertEqual(record["scenario"], "native_preflight")
+        self.assertEqual(record["platform"], platform)
+        self.assertEqual(code, {"ready": 0, "fail": 1, "inconclusive": 2}[record["result"]])
+        return record, events
+
+    def test_all_native_plans_use_read_only_commands(self):
+        for platform in ("linux", "darwin", "win32"):
+            record, events = self.exercise(platform=platform)
+            self.assertEqual(events, ["sample", "demo", "admin", "laptop", "server", "sample"])
+            self.assertEqual(record["result"], "ready")
+            self.assertEqual(len(record["checks"]), 9)
+            self.assertTrue(all(record["checks"].values()))
+
+    def test_rejects_incorrect_plans_and_keeps_going(self):
+        for node, key, changes in [("admin", "plan_1", {"ifname": "other"}),
+                                   ("laptop", "plan_2", {"mtu": 1280}),
+                                   ("server", "plan_3", {"routes": ["10.250.0.2/32"]})]:
+            record, events = self.exercise(replacements={node: changes})
+            self.assertEqual(record["result"], "fail")
+            self.assertFalse(record["checks"][key])
+            self.assertEqual(events[-2:], ["server", "sample"])
+
+    def test_host_conflict_and_unrelated_drift(self):
+        record, events = self.exercise(before=linux(orphan=True))
+        self.assertEqual(events, ["sample"])
+        self.assertEqual(record["result"], "fail")
+        for state in (linux(add_link=True), linux(orphan=True), linux(metric=51)):
+            self.assertEqual(self.exercise(after=state)[0]["result"], "fail")
+        after = linux()
+        after.links["other"] = (1500, 4)
+        record, _ = self.exercise(after=after)
+        self.assertEqual(record["result"], "inconclusive")
+        self.assertFalse(record["checks"]["links_unchanged"])
+
+    def test_redacted_errors_and_final_observation(self):
+        for problem, stage, reason in [
+                ({"before": OSError("secret")}, "before", "io_error"),
+                ({"after": ValueError("secret")}, "after", "invalid_data"),
+                ({"replacements": {"server": subprocess.TimeoutExpired("secret", 3)}}, "dry_run_3", "timeout"),
+                ({"replacements": {"laptop": subprocess.CalledProcessError(1, "secret")}},
+                 "dry_run_2", "command_failed"),
+                ({"replacements": {"admin": b'{"ifname":"secret", "ifname":"mesh0"}'}}, "plan_1", "invalid_data")]:
+            record, events = self.exercise(**problem)
+            self.assertEqual(record["result"], "inconclusive")
+            self.assertEqual((record["stage"], record["reason"]), (stage, reason))
+            self.assertEqual(events.count("sample"), 1 if stage == "before" else 2)
 
 
 if __name__ == "__main__":

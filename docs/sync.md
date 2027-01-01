@@ -2,7 +2,9 @@
 
 **English** · [日本語](sync.ja.md)
 
-**Version scope.** Use the Worker and clients from the same v0.5.0-rc.1 source. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+**Version scope.** Use the Worker and clients from the same source revision. The rc.2 checks use the rc.1 API and schema. Upgrading a v0.4.1 control service requires a D1 schema update and a fresh publication. For an existing deployment, read [Upgrade and recovery](#upgrade-and-recovery) before switching versions.
+
+For a quiet test deployment, run the [read-only control API checks](edge-check.md) with an enrolled certificate, an unregistered certificate and a snapshot already verified by the Rust client. You can rehearse the checks locally with `make dev-test`.
 
 For [signed path policies](paths.md#signed-path-policy), upgrade the Worker, signer, renewal authority and all nodes before distributing a version 4 or 5 payload. The v3 envelope, mTLS and polling protocol stay the same. A pending path expansion blocks activation and signed connection requests even on retry. Inspect `previous_path`, `path_policy`, `peer_relay`, `relay` and `path_approval_required` in the node review. Measurements stay on the nodes and generate no Worker calls or D1 writes.
 

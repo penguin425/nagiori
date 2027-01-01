@@ -15,6 +15,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import time
 from urllib.parse import urlsplit
 
@@ -121,6 +122,22 @@ def exercise(fields, lab):
     assert tag and get("laptop", "sync", {"If-None-Match": tag}, 304) == (tag, b"")
     print("PASS   mTLS, identity isolation, D1 snapshot and conditional polling")
 
+    def edge_check(expected):
+        command = [sys.executable, "-I", ROOT / "scripts/edge_check.py",
+                   "--config", "laptop.json", "--denied-config", "spare.json",
+                   "--snapshot", "laptop-current.json", "--websocket"]
+        result = subprocess.run(command, cwd=lab, capture_output=True, timeout=60)
+        assert result.returncode == expected and not result.stderr
+        report = json.loads(result.stdout)
+        assert report["result"] == ("pass" if expected == 0 else "fail")
+        return report["checks"]
+
+    assert edge_check(0) == dict.fromkeys((
+        "inputs", "sync", "snapshot", "sync_conditional", "sync_denied",
+        "snapshot_conditional", "snapshot_denied", "websocket", "websocket_denied",
+    ), True)
+    print("PASS   read-only edge check with a Rust-verified reference and WebSocket upgrade")
+
     @contextlib.contextmanager
     def events(peer):
         with contextlib.closing(connect(peer)) as client:
@@ -149,6 +166,7 @@ def exercise(fields, lab):
         clients["Viewer"]("disable", action, expect=403)
         clients["Administrator"]("disable", action)
         denied(lab, port, "laptop")
+        assert edge_check(1) == {"inputs": True, "sync": False}
         # Miniflare can take 10 seconds to forward a hibernatable socket's
         # close. Access to D1 must already be denied during this interval.
         assert laptop.read(4) == b"\x88\x02\x03\xf0"  # policy violation (1008)

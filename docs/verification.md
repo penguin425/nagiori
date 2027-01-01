@@ -2,6 +2,19 @@
 
 **English** · [日本語](verification.ja.md)
 
+## v0.5.0-rc.2 acceptance checks
+
+Use a single source revision and record its commit ID with each result. These checks cover parts of [T11–T20](nagiori-design.md#acceptance-tests). A missing report, an inconclusive check or an unavailable prerequisite gives no acceptance evidence.
+
+| Scope | What the check covers | Still requires a separate environment |
+|---|---|---|
+| T12–T13 · [Control API](edge-check.md) | `make dev-test` runs against a disposable Worker. An enrolled device must get the Rust-verified snapshot, conditional polling must return 304 and a spare certificate must receive 403. It also checks the WebSocket upgrade and loss of access after revocation. | Run the read-only check on a dedicated Cloudflare hostname. Exercise actual notification loss and certificate revocation separately. |
+| T14–T15 · [Discovery](traversal.md) and [direct rekey](direct.md) | Two isolated Linux SNAT endpoints exercise mutual consent, one-way blocking, initial packet loss, rekey and recovery after expiration. | Repeat on different physical networks and NAT types. `nat-check --redact` records provisional reachability only. |
+| T17 · [Recovery](recovery.md) | `npm run test:d1` in `control/` rejects a reactivated credential and a missing spent invitation on separate imports, then checks an intact restore and renewal. | Restore a dedicated remote D1 database using Time Travel and reconcile later events independently. |
+| T18 · [Native plans](platform-check.md) | Each build target checks three dry runs against the expected routes and compares host network state before and after. | Exercise real tunnel creation, interruption and cleanup on each supported desktop OS. |
+
+Keep only the redacted JSON or pass lines, build identity and test environment class in a shared record. Keep all keys, SQL exports, raw network tables, observer logs and command arguments private. T11, T16, T19 and T20 have no new acceptance claims in this revision.
+
 ## v0.5.0-rc.1 local verification
 
 The Linux x86-64 candidate passed 195 Rust tests, 11 separately run loopback tests, 81 Worker tests, 61 Python tests and [`make dev-test`](development.md). These results describe local checks before publication. They cover only part of [T11–T20](nagiori-design.md#acceptance-tests).

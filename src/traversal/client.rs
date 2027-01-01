@@ -471,7 +471,7 @@ fn discover(socket: &UdpSocket, opts: &Check, a: &Attempt) -> Result<Verified> {
     }
 }
 
-pub(crate) fn check(opts: Check) -> Result<()> {
+pub(crate) fn check(opts: Check, redact: bool) -> Result<()> {
     // Hold the writer lock for this one short attempt. No changing approval,
     // credentials or generation underneath an outstanding signed consent.
     let state = Store::open(&opts.state)?;
@@ -480,14 +480,19 @@ pub(crate) fn check(opts: Check) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_millis(25)))?;
     socket.set_write_timeout(Some(Duration::from_millis(25)))?;
     let path = discover(&socket, &opts, &a)?.path;
-    println!(
-        "{}",
-        serde_json::json!({
-            "peer":opts.peer,"generation":a.generation,"reachable":true,"provisional":true,
-            "path":if path.lan {"lan"}else{"stun"},
-            "local_candidate":path.local,"remote_candidate":path.remote
-        })
-    );
+    // Keep the public report on an allowlist even if more diagnostics are added.
+    let mut report = serde_json::json!({
+        "reachable": true,
+        "provisional": true,
+        "path": if path.lan { "lan" } else { "stun" },
+    });
+    if !redact {
+        report["peer"] = opts.peer.into();
+        report["generation"] = a.generation.into();
+        report["local_candidate"] = path.local.to_string().into();
+        report["remote_candidate"] = path.remote.to_string().into();
+    }
+    println!("{report}");
     Ok(())
 }
 

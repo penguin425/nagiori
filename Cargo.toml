@@ -4,7 +4,7 @@ resolver = "2"
 [package]
 name = "nagiori"
 description = "Experimental self-hosted WireGuard mesh VPN with signed policies, optional hybrid post-quantum key exchange, and local approval for new access."
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 license = "MIT"
 repository = "https://github.com/penguin425/nagiori"
 edition = "2021"

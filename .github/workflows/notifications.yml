@@ -24,8 +24,11 @@ jobs:
       - name: Test the Worker with in-memory SQLite
         working-directory: control
         run: |
-          npm ci --ignore-scripts
+          npm ci --include=dev --ignore-scripts
           npm test
+      - name: Rehearse recovery and reject stale restores with local D1
+        working-directory: control
+        run: npm run test:d1
       - name: Build and test the sync client
         run: |
           cargo build --locked --features openssl/vendored

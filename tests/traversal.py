@@ -18,7 +18,8 @@ import subprocess
 import tempfile
 import time
 
-from nat import PAIR, RELAY as OBSERVER, RELAY_ADDR as OBSERVER_ADDR, external, firewall, network
+from nat import (PAIR, RELAY as OBSERVER, RELAY_ADDR as OBSERVER_ADDR, external, firewall,
+                 network, verify_mapping)
 from netns import NODES, SET_PRIV, auto_payload, routes, stop, switch
 
 
@@ -71,13 +72,27 @@ def instrument(ns):
     return labels
 
 
+def packet_counts(chain, expected):
+    """Reject partial reads, malformed counters and changes to the rule order."""
+    rows = firewall("-n", "-v", "-x", "-L", chain).splitlines()
+    rules = [row.split() for row in rows if row.strip()]
+    if (len(rules) != 2 + len(expected) or rules[0][:2] != ["Chain", chain]
+            or rules[1][:3] != ["pkts", "bytes", "target"]):
+        raise RuntimeError(f"unexpected iptables output for {chain}")
+    values = []
+    for rule, target in zip(rules[2:], expected, strict=True):
+        if (len(rule) < 3 or rule[2] != target or not rule[0].isdecimal()
+                or not rule[1].isdecimal() or bool(int(rule[0])) != bool(int(rule[1]))):
+            raise RuntimeError(f"invalid iptables counters for {chain}")
+        values.append(int(rule[0]))
+    return values
+
+
 def counters(ns, labels):
     counts = {}
     for name, fd in ns.items():
         switch(fd)
-        rows = firewall("-n", "-v", "-x", "-L", "T14").splitlines()
-        values = [int(cols[0]) for row in rows if len(cols := row.split()) >= 3
-                  and cols[2] in ("RETURN", "DROP")]
+        values = packet_counts("T14", ["RETURN"] * 4 + ["DROP"] * 2)
         counts[name] = dict(zip(labels[name], values, strict=True))
         if counts[name]["udp"] or counts[name]["tcp"]:
             raise RuntimeError(f"{name} sent an unexpected datagram or TCP packet: {counts}")
@@ -88,8 +103,9 @@ def counters(ns, labels):
                 raise RuntimeError(f"{node} exceeded its {kind} limit: {counts}")
         for kind in ("binding", "poll"):
             # Request and response lengths match exactly in each class.
-            if counts["observer"][node, kind] > tx[kind]:
-                raise RuntimeError(f"observer amplified {node} {kind}: {counts}")
+            replies = counts["observer"][node, kind]
+            if replies > tx[kind]:
+                raise RuntimeError(f"unexpected observer response count for {node} {kind}: {counts}")
     return counts
 
 
@@ -110,11 +126,21 @@ def observer(stack, binary, lab, fd):
     return process, match[1]
 
 
+def check_redaction(out, err):
+    # An extra occurrence of a key could hide a disclosed value from a normal JSON parser.
+    result = json.loads(out, object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 3 else None)
+    if (err or len(out.splitlines()) != 1 or not isinstance(result, dict)
+            or result.get("path") != "stun" or result.get("reachable") is not True
+            or result.get("provisional") is not True):
+        raise RuntimeError("unexpected redacted NAT check output")
+
+
 def trial(binary, lab, ns, labels, case):
     """Each case starts with a fresh observer and empty candidate cache."""
-    success = case in ("stun", "lan", "one-lan", "fallback")
+    success = case in ("stun", "redacted", "lan", "one-lan", "fallback")
     selected = "lan" if case == "lan" else "stun"
     with ExitStack() as active:
+        inbound = {}
         for fd in ns.values():
             switch(fd)
             firewall("-Z", "T14")
@@ -132,11 +158,21 @@ def trial(binary, lab, ns, labels, case):
                    "--observer-key", key, "--lab"]
             if name == "server":
                 cmd.append("--accept")
+            if case == "redacted":
+                cmd.append("--redact")
             if case in ("lan", "fallback") or (case == "one-lan" and name == "laptop"):
                 cmd.append("--allow-lan")
-            if case in ("blocked", "fallback"):
-                address = external if case == "blocked" else signed
-                rule = ("INPUT", "-p", "udp", "-s", address(peer)[0], "-j", "DROP")
+            if case in ("blocked", "one-way", "fallback"):
+                address = signed if case == "fallback" else external
+                # After conntrack translates a reply, match the exact signed
+                # destination. Count the open direction too in the one-way case.
+                inbound[name] = "RETURN" if case == "one-way" and name == "laptop" else "DROP"
+                firewall("-N", "T14_IN")
+                active.callback(firewall, "-X", "T14_IN")
+                firewall("-A", "T14_IN", "-j", inbound[name])
+                active.callback(firewall, "-F", "T14_IN")
+                rule = ("INPUT", "-p", "udp", "-s", address(peer)[0], "--sport", str(address(peer)[1]),
+                        "-d", signed(name)[0], "--dport", str(signed(name)[1]), "-j", "T14_IN")
                 firewall("-I", *rule)
                 active.callback(firewall, "-D", *rule)
                 active.callback(switch, ns[name])
@@ -148,19 +184,32 @@ def trial(binary, lab, ns, labels, case):
         for name, process in processes.items():
             out, err = process.communicate(timeout=max(0.1, deadline - time.monotonic()))
             if process.returncode != (0 if success else 1):
-                raise RuntimeError(f"{case} {name} exited {process.returncode}: {out} {err}")
-            if success:
+                raise RuntimeError(f"{case} {name} exited {process.returncode}")
+            if case == "redacted":
+                check_redaction(out, err)
+            elif success:
                 peer = dict(PAIR)[name]
                 address = signed if selected == "lan" else external
                 result = json.loads(out)
                 if (result.get("reachable") is not True or result.get("provisional") is not True
+                        or type(result.get("generation")) is not int or result["generation"] != 1
                         or result.get("peer") != peer or result.get("path") != selected
                         or result.get("local_candidate") != endpoint(address(name))
                         or result.get("remote_candidate") != endpoint(address(peer))):
                     raise RuntimeError(f"{case} {name} got an unexpected path: {result}")
+            else:
+                expected_error = ("NAT check denied by ACL" if case == "denied" else
+                                  "no matching signed consent" if case in ("alone", "wrong-pin")
+                                  else "direct UDP verification failed")
+                if out.strip() or expected_error not in err:
+                    raise RuntimeError(f"{case} {name} did not report the expected refusal")
         if server.poll() is not None:
             raise RuntimeError("observer exited during the trial")
         counts = counters(ns, labels)
+        for name, action in inbound.items():
+            switch(ns[name])
+            if not packet_counts("T14_IN", [action])[0]:
+                raise RuntimeError(f"{case} did not exercise {action} at {name}")
         for name, _ in PAIR:
             tx = counts[name]
             if case == "denied" or name not in processes:
@@ -169,6 +218,9 @@ def trial(binary, lab, ns, labels, case):
                 continue
             if not tx["binding"] or not tx["poll"]:
                 raise RuntimeError(f"{case} {name} did not discover and exchange candidates: {counts}")
+            replies = counts["observer"]
+            if not replies[name, "binding"] or bool(replies[name, "poll"]) != (case != "alone"):
+                raise RuntimeError(f"{case} {name} unexpected observer replies: {counts}")
             expected = ({"stun", "lan"} if case == "fallback" else
                         set() if case in ("alone", "wrong-pin") else {selected})
             for kind in ("stun", "lan"):
@@ -185,6 +237,7 @@ def run(binary):
         # Reuse only the lab topology. The fourth namespace runs a UDP
         # observer and has no credentials or service for data forwarding.
         clients, fourth = network(stack, False)
+        verify_mapping(clients, fourth)
         ns = {"laptop": clients["laptop"], "server": clients["server"], "observer": fourth}
         initial = {}
         for name, fd in ns.items():
@@ -197,7 +250,8 @@ def run(binary):
         if payload.get("path_policy") != "direct-only" or "relay" in payload:
             raise RuntimeError("expected a signed direct-only network without any relay")
         labels = instrument(ns)
-        for case in ("denied", "alone", "stun", "lan", "one-lan", "fallback", "blocked", "wrong-pin"):
+        for case in ("denied", "alone", "stun", "redacted", "lan", "one-lan", "fallback", "blocked",
+                     "one-way", "wrong-pin"):
             trial(binary, lab, ns, labels, case)
         for name, fd in ns.items():
             switch(fd)

@@ -57,15 +57,43 @@ class PublishGate(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         workflow = (WORKFLOWS / "ci.yml").read_text()
+        cls.build = workflow.split("\n  build:\n", 1)[1].split("\n  control:\n", 1)[0]
         cls.control, cls.publish = workflow.split("\n  control:\n", 1)[1].split("\n  publish:\n", 1)
         # Extract the literal blocks at the workflow's step indentation.
         blocks = re.findall(r"^        run: \|\n((?:          .*\n?)+)", cls.publish, re.MULTILINE)
         cls.stage, cls.verify, cls.upload = map(textwrap.dedent, blocks)
 
+    @unittest.skipUnless(shutil.which("jq"), "Linux build runner uses jq")
+    def test_native_preflight_and_linux_nat_failure_handling(self):
+        native = self.build.split("      - name: Check native demo", 1)[1].split("      - name:", 1)[0]
+        self.assertIn('python -I tests/platform_preflight.py "$binary"', native)
+        self.assertNotIn("if:", native)
+        blocks = re.findall(r"^        run: \|\n((?:          .*\n?)+)", self.build, re.MULTILINE)
+        script, = (textwrap.dedent(block) for block in blocks if "tests/nat_acceptance.py" in block)
+        self.assertIn("--loss --negative", script)
+        # Only an explicit missing kernel capability may produce a warning.
+        for status, report, expected in (
+            (0, '{"result":"pass"}', True),
+            (1, '{"result":"fail"}', False),
+            (2, '{"result":"unavailable","reason":"namespace_preflight"}', True),
+            (2, '{"result":"unavailable","reason":"tun_unavailable"}', True),
+            (2, '{"result":"unavailable","reason":"binary_unavailable"}', False),
+            (2, "", False),
+        ):
+            with self.subTest(report=report), tempfile.TemporaryDirectory() as tmp:
+                summary = Path(tmp) / "summary"
+                cmd = 'python() { echo "$REPORT"; return "$STATUS"; }\n' + script
+                proc = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", cmd], timeout=5,
+                                      env=dict(TARGET="linux", REPORT=report, STATUS=str(status),
+                                               GITHUB_STEP_SUMMARY=str(summary)), capture_output=True)
+                self.assertEqual(proc.returncode == 0, expected, proc.stderr)
+                self.assertEqual(summary.exists(), status == 2 and expected)
+
     def test_reusable_control_tests_and_signing_are_prerequisites(self):
         control = (WORKFLOWS / "notifications.yml").read_text()
         self.assertIn("\n  workflow_call:\n", control)
         self.assertIn("npm test", control)
+        self.assertIn("npm run test:d1", control)
         self.assertIn("uses: ./.github/workflows/notifications.yml", self.control)
         self.assertIn("github.ref_type == 'tag'", self.control)
         self.assertIn("needs: [version, audit, test, build, control]", self.publish)
